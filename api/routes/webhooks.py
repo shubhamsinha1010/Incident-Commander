@@ -14,33 +14,28 @@ from __future__ import annotations
 import uuid
 from typing import Any
 
-from fastapi import APIRouter, BackgroundTasks, Request, status
+from fastapi import APIRouter, BackgroundTasks, status
 from fastapi.responses import JSONResponse
 
+from api.routes.incidents import _config, _graph
 from api.schemas.webhook import DatadogWebhookPayload, PagerDutyWebhookPayload
 from incident_commander.core.logging import get_logger
 from incident_commander.core.state import initial_state
-from incident_commander.graphs.supervisor import graph
-from incident_commander.services.checkpointer import get_sync_checkpointer
 
 router = APIRouter(prefix="/webhooks", tags=["webhooks"])
 logger = get_logger(__name__)
 
 
-def _config(incident_id: str) -> dict[str, Any]:
-    from incident_commander.core.config import get_settings
-    settings = get_settings()
-    return {
-        "configurable": {"thread_id": incident_id},
-        "recursion_limit": settings.max_investigation_cycles * 12,
-    }
-
-
 async def _run_investigation(state: dict[str, Any], incident_id: str) -> None:
-    """Run the graph in the background — fire-and-forget from webhook handler."""
+    """Run the graph in the background — fire-and-forget from the webhook handler.
+
+    Alerting systems do not consume SSE, so this path uses ``ainvoke`` and lets
+    the engineer poll ``GET /incidents/{id}`` for the approval decision. The run
+    stops at the HITL interrupt exactly as it does for interactive requests.
+    """
     config = _config(incident_id)
     try:
-        await graph.ainvoke(state, config=config)
+        await _graph().ainvoke(state, config=config)
         logger.info("webhook.investigation_complete", incident_id=incident_id)
     except Exception as exc:
         logger.error("webhook.investigation_failed", incident_id=incident_id, error=str(exc))
@@ -71,7 +66,11 @@ async def pagerduty_webhook(
         )
         background_tasks.add_task(_run_investigation, state, incident_id)
         incidents_created.append(incident_id)
-        logger.info("webhook.pagerduty.incident_created", incident_id=incident_id, service=inc.service_name)
+        logger.info(
+            "webhook.pagerduty.incident_created",
+            incident_id=incident_id,
+            service=inc.service_name,
+        )
 
     return JSONResponse(
         status_code=202,

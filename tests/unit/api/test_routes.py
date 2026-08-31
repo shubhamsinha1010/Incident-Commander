@@ -150,9 +150,23 @@ class TestApproveAction:
 #  GET /incidents/{id}/history
 # --------------------------------------------------------------------------- #
 
+def _async_iter(items: list[Any]) -> Any:
+    """Wrap snapshots as an async iterator.
+
+    The routes use aget_state_history because AsyncPostgresSaver rejects the
+    synchronous state API, so the mock has to be async too.
+    """
+
+    async def generator() -> Any:
+        for item in items:
+            yield item
+
+    return generator()
+
+
 class TestIncidentHistory:
     async def test_history_returns_steps(self, client: AsyncClient) -> None:
-        """Mock get_state_history to return fake snapshots and verify the endpoint format."""
+        """Mock the history API to return fake snapshots and verify the response format."""
         incident_id = "INC-HISTORY-001"
 
         fake_snapshot = MagicMock()
@@ -171,7 +185,7 @@ class TestIncidentHistory:
         }
 
         with patch("api.routes.incidents.graph") as mock_graph:
-            mock_graph.get_state_history.return_value = iter([fake_snapshot])
+            mock_graph.aget_state_history.return_value = _async_iter([fake_snapshot])
             resp = await client.get(f"/api/v1/incidents/{incident_id}/history")
 
         assert resp.status_code == 200
@@ -184,9 +198,74 @@ class TestIncidentHistory:
 
     async def test_history_nonexistent_returns_404(self, client: AsyncClient) -> None:
         with patch("api.routes.incidents.graph") as mock_graph:
-            mock_graph.get_state_history.return_value = iter([])
+            mock_graph.aget_state_history.return_value = _async_iter([])
             resp = await client.get("/api/v1/incidents/GHOST-INCIDENT/history")
         assert resp.status_code == 404
+
+    async def test_history_handles_checkpoints_with_no_audit_events(
+        self, client: AsyncClient
+    ) -> None:
+        """The earliest checkpoints are written before any node appends an audit event."""
+        empty_audit = MagicMock()
+        empty_audit.next = ["supervisor"]
+        empty_audit.values = {
+            "status": IncidentStatus.OPEN,
+            "routing_decision": "",
+            "investigation_cycles": 0,
+            "diagnosis": "",
+            "confidence": 0.0,
+            "log_findings": [],
+            "metrics_findings": [],
+            "change_findings": [],
+            "runbook_findings": [],
+            "audit_trail": [],
+        }
+
+        with patch("api.routes.incidents.graph") as mock_graph:
+            mock_graph.aget_state_history.return_value = _async_iter([empty_audit])
+            resp = await client.get("/api/v1/incidents/INC-EMPTY-AUDIT/history")
+
+        assert resp.status_code == 200
+        entry = resp.json()[0]
+        assert entry["timestamp"] == ""
+        assert entry["audit_events"] == 0
+
+    async def test_history_steps_are_numbered_chronologically(
+        self, client: AsyncClient
+    ) -> None:
+        """get_state_history yields newest first; the API returns oldest first."""
+
+        def snapshot(status: str, next_node: str) -> MagicMock:
+            snap = MagicMock()
+            snap.next = [next_node]
+            snap.values = {
+                "status": status,
+                "routing_decision": "",
+                "investigation_cycles": 0,
+                "diagnosis": "",
+                "confidence": 0.0,
+                "log_findings": [],
+                "metrics_findings": [],
+                "change_findings": [],
+                "runbook_findings": [],
+                "audit_trail": [{"timestamp": "2026-08-23T10:00:00+00:00", "agent": "x"}],
+            }
+            return snap
+
+        newest_first = [
+            snapshot(IncidentStatus.AWAITING_APPROVAL, "human_approval"),
+            snapshot(IncidentStatus.INVESTIGATING, "planner"),
+        ]
+
+        with patch("api.routes.incidents.graph") as mock_graph:
+            mock_graph.aget_state_history.return_value = _async_iter(newest_first)
+            resp = await client.get("/api/v1/incidents/INC-ORDER/history")
+
+        assert resp.status_code == 200
+        history = resp.json()
+        assert [entry["step"] for entry in history] == [0, 1]
+        assert history[0]["status"] == IncidentStatus.INVESTIGATING
+        assert history[-1]["status"] == IncidentStatus.AWAITING_APPROVAL
 
 
 # --------------------------------------------------------------------------- #

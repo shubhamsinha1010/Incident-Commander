@@ -18,6 +18,11 @@ class Settings(BaseSettings):
     )
 
     # LLM
+    llm_provider: str = Field(
+        default="openai",
+        pattern="^(openai|fake)$",
+        description="Use 'fake' for offline demos and tests — no API key required.",
+    )
     openai_api_key: str = Field(default="", description="OpenAI API key")
     openai_base_url: str = Field(
         default="https://api.openai.com/v1", description="LLM base URL"
@@ -26,9 +31,13 @@ class Settings(BaseSettings):
     llm_temperature: float = Field(default=0.0, ge=0.0, le=2.0)
     llm_max_retries: int = Field(default=3, ge=1)
 
-    # Checkpointing
+    # Checkpointing (per-incident thread state)
     checkpoint_backend: str = Field(default="memory", pattern="^(memory|postgres)$")
     database_url: str = Field(default="")
+
+    # Long-term Store (cross-incident memory). Defaults to the checkpoint backend
+    # so a single CHECKPOINT_BACKEND=postgres makes both layers durable.
+    memory_backend: str = Field(default="", pattern="^(memory|postgres)?$")
 
     # API
     api_host: str = Field(default="0.0.0.0")
@@ -58,6 +67,16 @@ class Settings(BaseSettings):
     @property
     def is_production(self) -> bool:
         return self.environment == "production"
+
+    @property
+    def effective_memory_backend(self) -> str:
+        """Store backend, falling back to the checkpoint backend when unset."""
+        return self.memory_backend or self.checkpoint_backend
+
+    @property
+    def postgres_enabled(self) -> bool:
+        """True when durable Postgres persistence is both requested and configured."""
+        return self.checkpoint_backend == "postgres" and bool(self.database_url)
 
 
 @lru_cache(maxsize=1)
