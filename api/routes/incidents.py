@@ -19,6 +19,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, status
 from sse_starlette.sse import EventSourceResponse
 
+from api.runtime import get_runtime_graph
 from api.schemas.incident import (
     ApproveActionRequest,
     CreateIncidentRequest,
@@ -28,10 +29,10 @@ from api.schemas.webhook import EditPlanRequest
 from incident_commander.core.config import get_settings
 from incident_commander.core.constants import IncidentStatus
 from incident_commander.core.exceptions import IncidentNotFoundError
-from incident_commander.services.tracing import get_langsmith_run_url
 from incident_commander.core.logging import get_logger
 from incident_commander.core.state import initial_state
 from incident_commander.graphs.supervisor import graph
+from incident_commander.services.tracing import get_langsmith_run_url, thread_config
 
 router = APIRouter(prefix="/incidents", tags=["incidents"])
 logger = get_logger(__name__)
@@ -41,16 +42,31 @@ logger = get_logger(__name__)
 #  Helpers
 # --------------------------------------------------------------------------- #
 
+def _graph() -> Any:
+    """Resolve the graph per request.
+
+    Returns the Postgres-backed graph registered by the lifespan when durable
+    persistence is enabled, otherwise the module-level in-memory graph.
+    """
+    return get_runtime_graph() or graph
+
+
 def _config(incident_id: str) -> dict[str, Any]:
     settings = get_settings()
-    return {
+    config = {
         "configurable": {"thread_id": incident_id},
         "recursion_limit": settings.max_investigation_cycles * 12,
     }
+    # Tag the run so LangSmith groups every step of an incident under one thread.
+    config.update(thread_config(incident_id))
+    return config
 
 
 async def _get_state(incident_id: str) -> dict[str, Any]:
-    snapshot = graph.get_state(_config(incident_id))
+    # Always use the async state API. AsyncPostgresSaver raises InvalidStateError
+    # on synchronous get_state/update_state/get_state_history from the event
+    # loop, so the sync variants only ever work with MemorySaver.
+    snapshot = await _graph().aget_state(_config(incident_id))
     if snapshot is None or not snapshot.values:
         raise IncidentNotFoundError(incident_id)
     return snapshot.values
@@ -62,7 +78,7 @@ async def _state_event_stream(
 ) -> AsyncGenerator[dict[str, Any], None]:
     """Yield SSE state-update events from the graph."""
     config = _config(incident_id)
-    async for event in graph.astream(input_state, config=config, stream_mode="values"):
+    async for event in _graph().astream(input_state, config=config, stream_mode="values"):
         yield {
             "event": "state_update",
             "data": json.dumps({
@@ -88,7 +104,7 @@ async def _token_stream(
     exactly like ChatGPT streaming — not just state snapshots.
     """
     config = _config(incident_id)
-    async for event_type, event_data in graph.astream(
+    async for event_type, event_data in _graph().astream(
         input_state, config=config, stream_mode="messages"
     ):
         if event_type == "messages":
@@ -185,13 +201,19 @@ async def approve_action(
         notes=body.notes,
     )
 
-    graph.update_state(
+    # as_node is explicit because node inference is ambiguous whenever several
+    # nodes wrote at the same version — which this graph does on every analyst
+    # fan-out. Attributing the update to human_approval is also exactly right:
+    # the human decision *is* that node's result, so the resume follows its
+    # outgoing edge to the executor.
+    await _graph().aupdate_state(
         config,
         {
             "approved_action": approved_action,
             "approval_notes": body.notes,
             "status": IncidentStatus.REMEDIATING,
         },
+        as_node="human_approval",
     )
 
     return EventSourceResponse(
@@ -211,12 +233,15 @@ async def get_incident_history(incident_id: str) -> list[dict[str, Any]]:
     history: list[dict[str, Any]] = []
 
     try:
-        for snapshot in graph.get_state_history(config):
+        async for snapshot in _graph().aget_state_history(config):
             values = snapshot.values or {}
+            # Early checkpoints exist before any node has appended to the audit
+            # trail, so this list is routinely empty — never index it blindly.
+            audit_trail = values.get("audit_trail") or []
+            last_event = audit_trail[-1] if audit_trail else {}
             history.append({
-                "step": len(history),
                 "node": snapshot.next[0] if snapshot.next else "END",
-                "timestamp": values.get("audit_trail", [{}])[-1].get("timestamp", ""),
+                "timestamp": last_event.get("timestamp", ""),
                 "status": values.get("status", ""),
                 "routing_decision": values.get("routing_decision", ""),
                 "investigation_cycles": values.get("investigation_cycles", 0),
@@ -228,15 +253,21 @@ async def get_incident_history(incident_id: str) -> list[dict[str, Any]]:
                     + len(values.get("change_findings", []))
                     + len(values.get("runbook_findings", []))
                 ),
-                "audit_events": len(values.get("audit_trail", [])),
+                "audit_events": len(audit_trail),
             })
     except Exception as exc:
-        raise HTTPException(status_code=404, detail=f"Incident history not found: {exc}")
+        logger.error("incident.history_failed", incident_id=incident_id, error=str(exc))
+        raise HTTPException(status_code=500, detail="Failed to read incident history.")
 
     if not history:
         raise HTTPException(status_code=404, detail=f"Incident '{incident_id}' not found.")
 
-    return list(reversed(history))  # chronological order
+    # get_state_history yields newest first; present it oldest first and number
+    # the steps in the same direction so step 0 is where the incident began.
+    chronological = list(reversed(history))
+    for index, entry in enumerate(chronological):
+        entry["step"] = index
+    return chronological
 
 
 @router.get("/{incident_id}/stream/tokens")
@@ -285,7 +316,12 @@ async def edit_plan(incident_id: str, body: EditPlanRequest) -> dict[str, Any]:
     proposed_actions[body.action_index] = updated_action
 
     config = _config(incident_id)
-    graph.update_state(config, {"proposed_actions": proposed_actions})
+    # Attributed to the planner, not human_approval: the plan changed but nobody
+    # has approved it yet. Re-running the planner's routing keeps a destructive
+    # action parked at the approval gate instead of releasing it to the executor.
+    await _graph().aupdate_state(
+        config, {"proposed_actions": proposed_actions}, as_node="planner"
+    )
 
     logger.info(
         "incident.plan_edited",
@@ -325,6 +361,10 @@ async def close_incident(incident_id: str) -> dict[str, str]:
     except IncidentNotFoundError:
         raise HTTPException(status_code=404, detail="Incident not found.")
 
-    graph.update_state(_config(incident_id), {"status": IncidentStatus.CLOSED})
+    # Attributed to resolve, whose only edge is END: closing an incident ends the
+    # workflow rather than leaving a node queued to run.
+    await _graph().aupdate_state(
+        _config(incident_id), {"status": IncidentStatus.CLOSED}, as_node="resolve"
+    )
     logger.info("incident.closed", incident_id=incident_id)
     return {"incident_id": incident_id, "status": IncidentStatus.CLOSED}

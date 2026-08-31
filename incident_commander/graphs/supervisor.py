@@ -42,12 +42,14 @@ def _human_approval_node(state: dict) -> dict:
     return {}
 
 
-def build_graph(checkpointer: object | None = None) -> object:
+def build_graph(checkpointer: object | None = None, store: object | None = None) -> object:
     """Build and compile the supervisor graph.
 
     Args:
         checkpointer: Optional checkpointer to wire in.  Pass None for tests
                       that exercise routing without persistence.
+        store: Optional cross-thread Store for long-term incident memory.
+               Supplied by the API lifespan when Postgres is enabled.
     """
     builder = StateGraph(IncidentStateDict)
 
@@ -110,7 +112,11 @@ def build_graph(checkpointer: object | None = None) -> object:
     compile_kwargs: dict = {}
     if checkpointer is not None:
         compile_kwargs["checkpointer"] = checkpointer
+        # HITL requires a checkpointer: the pause must outlive the request that
+        # started it, so there has to be somewhere to persist the paused state.
         compile_kwargs["interrupt_before"] = ["human_approval"]
+    if store is not None:
+        compile_kwargs["store"] = store
 
     return builder.compile(**compile_kwargs)
 

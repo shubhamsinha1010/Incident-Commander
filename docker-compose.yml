@@ -1,36 +1,13 @@
-version: "3.9"
-
 services:
-  api:
-    build:
-      context: .
-      dockerfile: docker/Dockerfile
-    ports:
-      - "8000:8000"
-    env_file:
-      - .env
-    environment:
-      CHECKPOINT_BACKEND: postgres
-      DATABASE_URL: postgresql+psycopg://incidentuser:incidentpass@postgres:5432/incident_commander
-    depends_on:
-      postgres:
-        condition: service_healthy
-    healthcheck:
-      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/health')\""]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-      start_period: 15s
-    restart: unless-stopped
-
   postgres:
     image: postgres:16-alpine
     environment:
       POSTGRES_USER: incidentuser
       POSTGRES_PASSWORD: incidentpass
       POSTGRES_DB: incident_commander
+    # Host port is configurable so the demo does not clash with a local Postgres.
     ports:
-      - "5432:5432"
+      - "${POSTGRES_HOST_PORT:-5432}:5432"
     volumes:
       - pg_data:/var/lib/postgresql/data
     healthcheck:
@@ -39,6 +16,58 @@ services:
       timeout: 5s
       retries: 5
     restart: unless-stopped
+
+  api:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    # Override API_HOST_PORT if something already owns 8000 on your machine.
+    # Only the host side changes; in-cluster URLs stay http://api:8000.
+    ports:
+      - "${API_HOST_PORT:-8000}:8000"
+    # Optional: a local .env overrides the defaults below. The demo runs without one.
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      # Durable checkpoints: paused approvals survive restarts and any replica
+      # can resume any incident thread.
+      CHECKPOINT_BACKEND: postgres
+      # libpq conninfo (psycopg) — not a SQLAlchemy URL, so no "+psycopg" prefix.
+      DATABASE_URL: postgresql://incidentuser:incidentpass@postgres:5432/incident_commander
+      # Deterministic offline agents so the demo needs no API key. Override with
+      # LLM_PROVIDER=openai (plus OPENAI_API_KEY) to run against a real model.
+      LLM_PROVIDER: ${LLM_PROVIDER:-fake}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      LANGCHAIN_TRACING_V2: ${LANGCHAIN_TRACING_V2:-false}
+      LANGCHAIN_API_KEY: ${LANGCHAIN_API_KEY:-}
+      LANGCHAIN_PROJECT: ${LANGCHAIN_PROJECT:-incident-commander}
+      ENVIRONMENT: ${ENVIRONMENT:-development}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/health')\""]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    restart: unless-stopped
+
+  # One-command walkthrough: PagerDuty alert -> parallel investigation ->
+  # HITL interrupt -> approve -> resume -> resolved.
+  # Started only via the "demo" profile so `docker compose up` stays a plain API.
+  demo:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    profiles: ["demo"]
+    depends_on:
+      api:
+        condition: service_healthy
+    command: ["python", "scripts/demo_incident_flow.py", "--base-url", "http://api:8000"]
+    restart: "no"
 
 volumes:
   pg_data:
