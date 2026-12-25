@@ -1,7 +1,7 @@
 # Incident Commander
 
 > A production-grade SRE multi-agent copilot built on **LangGraph 1.0**.  
-> Demonstrates every concept that appears in LangGraph interviews and production deployments.
+> Investigates alerts in parallel and asks before risky fixes.
 
 ---
 
