@@ -1,4 +1,4 @@
-.PHONY: install dev test test-unit test-integration lint typecheck clean docker-up docker-down pre-commit-install
+.PHONY: install dev demo demo-local test test-unit test-integration lint typecheck clean docker-up docker-down pre-commit-install
 
 install:
 	pip install -e ".[dev]"
@@ -38,7 +38,21 @@ clean:
 	rm -rf .pytest_cache .mypy_cache .ruff_cache htmlcov .coverage
 
 docker-up:
-	docker-compose up --build -d
+	docker compose up --build -d
 
 docker-down:
-	docker-compose down -v
+	docker compose down -v
+
+# One command: Postgres + API + a scripted PagerDuty alert that pauses for
+# approval and then resumes. No API keys required (LLM_PROVIDER=fake). The login token and
+# webhook secret are random and new on every run, so no working password sits in this repo.
+demo:
+	@export API_TOKEN=$$(openssl rand -hex 32) PAGERDUTY_WEBHOOK_SECRET=$$(openssl rand -hex 32); \
+	hash=$$(printf %s "$$API_TOKEN" | openssl dgst -sha256 -r | cut -d' ' -f1); \
+	export API_USERS="{\"$$hash\": {\"name\": \"demo\", \"role\": \"approver\"}}"; \
+	docker compose --profile demo up --build --abort-on-container-exit --exit-code-from demo
+
+# Same walkthrough against an already-running local API (make dev in another shell).
+# Needs API_TOKEN and PAGERDUTY_WEBHOOK_SECRET, matching what that API was started with.
+demo-local:
+	LLM_PROVIDER=fake python scripts/demo_incident_flow.py

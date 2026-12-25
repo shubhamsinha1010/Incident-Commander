@@ -41,13 +41,16 @@ class PagerDutyIncidentBody(BaseModel):
 
 
 class PagerDutyWebhookPayload(BaseModel):
-    """PagerDuty v3 webhook payload (messages array format)."""
+    """PagerDuty webhook payload: one v3 `event`, or the older `messages` list."""
+    event: dict[str, Any] = Field(default_factory=dict)
     messages: list[dict[str, Any]] = Field(default_factory=list)
 
     model_config = {"extra": "ignore"}
 
     def incidents(self) -> list[PagerDutyIncidentBody]:
         result = []
+        if self.event.get("event_type") == "incident.triggered":
+            result.append(PagerDutyIncidentBody(**self.event.get("data", {})))
         for msg in self.messages:
             inc_data = msg.get("incident", {})
             if inc_data:
@@ -61,6 +64,7 @@ class PagerDutyWebhookPayload(BaseModel):
 
 class DatadogWebhookPayload(BaseModel):
     """Datadog webhook payload (standard alert format)."""
+    id: str | int = Field(default="", description="Lets us spot the same alert sent twice")
     title: str = Field(default="Datadog Alert")
     text: str = Field(default="")
     alert_type: str = Field(default="info")  # "error" | "warning" | "info" | "success"

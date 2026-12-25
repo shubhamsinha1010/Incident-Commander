@@ -6,9 +6,11 @@ Using .with_structured_output(Model) on the LLM ensures:
 - Immediate failure on bad LLM output instead of silent corruption downstream
 """
 
-from typing import Any, Literal
+from typing import Any, Literal, Self
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
+
+from incident_commander.core.constants import SAFE_ACTIONS
 
 
 # --------------------------------------------------------------------------- #
@@ -59,8 +61,14 @@ class ProposedAction(BaseModel):
     ]
     description: str
     service: str
-    is_destructive: bool
+    is_destructive: bool = True
     priority: int = Field(ge=1, le=5)
+
+    @model_validator(mode="after")
+    def _risk_is_decided_in_code(self) -> Self:
+        """Ignore the model's own answer. Text in a log line could talk it into "safe"."""
+        self.is_destructive = self.action_type not in SAFE_ACTIONS
+        return self
 
 
 class PlannerOutput(BaseModel):

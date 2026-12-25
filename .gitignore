@@ -15,3 +15,5 @@ htmlcov/
 coverage.xml
 *.log
 .DS_Store
+.idea/
+.vscode/
