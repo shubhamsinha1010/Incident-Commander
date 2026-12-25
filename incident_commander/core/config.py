@@ -3,11 +3,12 @@
 Single source of truth for all config — never read os.environ directly elsewhere.
 """
 
+import json
 from functools import lru_cache
-from typing import Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 
 class ApiUser(BaseModel):
@@ -20,7 +21,6 @@ class Settings(BaseSettings):
         env_file=".env",
         env_file_encoding="utf-8",
         case_sensitive=False,
-        env_ignore_empty=True,
         extra="ignore",
     )
 
@@ -30,7 +30,7 @@ class Settings(BaseSettings):
         pattern="^(openai|fake)$",
         description="Use 'fake' for offline demos and tests — no API key required.",
     )
-    openai_api_key: str = Field(default="", description="OpenAI API key")
+    openai_api_key: str = Field(default="", repr=False, description="OpenAI API key")
     openai_base_url: str = Field(
         default="https://api.openai.com/v1", description="LLM base URL"
     )
@@ -40,7 +40,7 @@ class Settings(BaseSettings):
 
     # Checkpointing (per-incident thread state)
     checkpoint_backend: str = Field(default="memory", pattern="^(memory|postgres)$")
-    database_url: str = Field(default="")
+    database_url: str = Field(default="", repr=False)
 
     # Long-term Store (cross-incident memory). Defaults to the checkpoint backend
     # so a single CHECKPOINT_BACKEND=postgres makes both layers durable.
@@ -52,15 +52,16 @@ class Settings(BaseSettings):
     api_debug: bool = Field(default=False)
 
     # Access. All empty by default, which refuses every request. See api/security.py.
-    api_users: dict[str, ApiUser] = Field(
+    # repr=False here and above keeps secrets out of logs and failed test output.
+    api_users: Annotated[dict[str, ApiUser], NoDecode] = Field(
         default_factory=dict, description="SHA-256 of each person's token -> name and role"
     )
-    pagerduty_webhook_secret: str = Field(default="")
-    datadog_webhook_token: str = Field(default="")
+    pagerduty_webhook_secret: str = Field(default="", repr=False)
+    datadog_webhook_token: str = Field(default="", repr=False)
 
     # LangSmith
     langchain_tracing_v2: bool = Field(default=False)
-    langchain_api_key: str = Field(default="")
+    langchain_api_key: str = Field(default="", repr=False)
     langchain_project: str = Field(default="incident-commander")
 
     # App behaviour
@@ -68,6 +69,12 @@ class Settings(BaseSettings):
     log_level: str = Field(default="INFO")
     max_investigation_cycles: int = Field(default=5, ge=1, le=20)
     rollback_enabled: bool = Field(default=True)
+
+    @field_validator("api_users", mode="before")
+    @classmethod
+    def parse_api_users(cls, v: Any) -> Any:
+        """JSON from the environment. A blank value means nobody, not an error."""
+        return json.loads(v or "{}") if isinstance(v, str) else v
 
     @field_validator("checkpoint_backend")
     @classmethod
