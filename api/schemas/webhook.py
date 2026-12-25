@@ -7,7 +7,7 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 from incident_commander.core.constants import IncidentSeverity
-
+from incident_commander.core.output_models import ProposedAction
 
 # --------------------------------------------------------------------------- #
 #  PagerDuty
@@ -97,6 +97,13 @@ class DatadogWebhookPayload(BaseModel):
 # --------------------------------------------------------------------------- #
 #  Edit-plan schema
 # --------------------------------------------------------------------------- #
+
+class EditedAction(ProposedAction):
+    """A proposed action after a person changed it. Unknown fields are refused, not ignored."""
+    version: str | None = Field(default=None, min_length=1, description="Roll back to this one")
+
+    model_config = {"extra": "forbid"}
+
 
 class EditPlanRequest(BaseModel):
     """Request to modify a proposed action before approval."""

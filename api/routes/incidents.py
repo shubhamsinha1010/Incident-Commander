@@ -22,6 +22,7 @@ from weakref import WeakValueDictionary
 
 import psycopg
 from fastapi import APIRouter, Depends, HTTPException, status
+from pydantic import ValidationError
 from sse_starlette.sse import EventSourceResponse
 
 from api.runtime import get_runtime_graph
@@ -30,7 +31,7 @@ from api.schemas.incident import (
     CreateIncidentRequest,
     IncidentStatusResponse,
 )
-from api.schemas.webhook import EditPlanRequest
+from api.schemas.webhook import EditedAction, EditPlanRequest
 from api.security import approver, current_user
 from incident_commander.core.config import ApiUser, get_settings
 from incident_commander.core.constants import IncidentStatus
@@ -380,7 +381,12 @@ async def edit_plan(
                 ),
             )
 
-        updated_action = {**proposed_actions[body.action_index], **body.updates}
+        try:
+            edited = EditedAction(**{**proposed_actions[body.action_index], **body.updates})
+        except ValidationError as exc:
+            problems = [f"{'.'.join(map(str, e['loc']))}: {e['msg']}" for e in exc.errors()]
+            raise HTTPException(422, "; ".join(problems)) from exc
+        updated_action = edited.model_dump(exclude_none=True)
         proposed_actions[body.action_index] = updated_action
 
         config = _config(incident_id)
@@ -388,7 +394,22 @@ async def edit_plan(
         # has approved it yet. Re-running the planner's routing keeps a destructive
         # action parked at the approval gate instead of releasing it to the executor.
         await _graph().aupdate_state(
-            config, {"proposed_actions": proposed_actions}, as_node="planner"
+            config,
+            {
+                "proposed_actions": proposed_actions,
+                "audit_trail": [
+                    {
+                        "agent": "human",
+                        "timestamp": datetime.now(tz=UTC).isoformat(),
+                        "decision": "edited the plan",
+                        "action_index": body.action_index,
+                        "updates": body.updates,
+                        "edited_by": user.name,
+                        "notes": body.notes,
+                    }
+                ],
+            },
+            as_node="planner",
         )
 
     logger.info(

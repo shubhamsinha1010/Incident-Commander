@@ -491,7 +491,7 @@ function renderOutput(state, incidentId) {
             <span style="font-size:11px;color:var(--muted)">P${escHtml(a.priority)}</span>
           </div>
           <div class="action-desc">${escHtml(a.description)}</div>
-          <div class="action-service">${escHtml(a.service)}</div>
+          <div class="action-service">${escHtml(a.service)}${a.version ? ` → ${escHtml(a.version)}` : ''}</div>
         </div>
       </div>`
     ).join('');
