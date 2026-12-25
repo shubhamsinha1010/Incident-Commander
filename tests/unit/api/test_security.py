@@ -84,10 +84,11 @@ class TestLogin:
         resp = await client.request(method, f"{API}/incidents{path}", headers=headers)
         assert resp.status_code == 401
 
+    @pytest.mark.parametrize("users", ["", "{}"])
     async def test_no_configured_users_means_nobody_gets_in(
-        self, client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+        self, client: AsyncClient, monkeypatch: pytest.MonkeyPatch, users: str
     ) -> None:
-        monkeypatch.setenv("API_USERS", "{}")
+        monkeypatch.setenv("API_USERS", users)
         get_settings.cache_clear()
         assert (await client.get(f"{API}/incidents/X", headers=APPROVER)).status_code == 401
 
@@ -95,6 +96,13 @@ class TestLogin:
         digest = next(iter(get_settings().api_users))
         headers = {"Authorization": f"Bearer {digest}"}
         assert (await client.get(f"{API}/incidents/X", headers=headers)).status_code == 401
+
+    def test_printing_the_settings_hides_secrets(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        names = ("OPENAI_API_KEY", "LANGCHAIN_API_KEY", "DATABASE_URL")
+        for name in (*names, "PAGERDUTY_WEBHOOK_SECRET", "DATADOG_WEBHOOK_TOKEN"):
+            monkeypatch.setenv(name, "do-not-print")
+        get_settings.cache_clear()
+        assert "do-not-print" not in repr(get_settings())
 
     async def test_viewer_can_read_but_not_decide(self, client: AsyncClient) -> None:
         await seed("INC-VIEWER")
