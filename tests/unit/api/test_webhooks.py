@@ -11,6 +11,7 @@ from api.app import create_app
 from incident_commander.core.constants import IncidentSeverity, IncidentStatus
 from incident_commander.core.state import initial_state
 from incident_commander.graphs.supervisor import graph
+from tests.conftest import APPROVER, DATADOG_TOKEN, sign_pagerduty
 
 
 @pytest.fixture()
@@ -20,7 +21,9 @@ def app():
 
 @pytest.fixture()
 async def client(app):
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test", headers=APPROVER
+    ) as c:
         yield c
 
 
@@ -40,7 +43,7 @@ class TestPagerDutyWebhook:
             ]
         }
         with patch("api.routes.webhooks._run_investigation", new_callable=AsyncMock):
-            resp = await client.post("/api/v1/webhooks/pagerduty", json=payload)
+            resp = await client.post("/api/v1/webhooks/pagerduty", **sign_pagerduty(payload))
         assert resp.status_code == 202
         data = resp.json()
         assert data["accepted"] is True
@@ -48,7 +51,9 @@ class TestPagerDutyWebhook:
         assert data["incidents_created"][0].startswith("PD-")
 
     async def test_accepts_empty_messages(self, client: AsyncClient) -> None:
-        resp = await client.post("/api/v1/webhooks/pagerduty", json={"messages": []})
+        resp = await client.post(
+            "/api/v1/webhooks/pagerduty", **sign_pagerduty({"messages": []})
+        )
         assert resp.status_code == 202
         assert resp.json()["incidents_created"] == []
 
@@ -65,7 +70,11 @@ class TestDatadogWebhook:
             "tags": "env:prod,team:payments",
         }
         with patch("api.routes.webhooks._run_investigation", new_callable=AsyncMock):
-            resp = await client.post("/api/v1/webhooks/datadog", json=payload)
+            resp = await client.post(
+                "/api/v1/webhooks/datadog",
+                json=payload,
+                headers={"X-Webhook-Token": DATADOG_TOKEN},
+            )
         assert resp.status_code == 202
         data = resp.json()
         assert data["accepted"] is True

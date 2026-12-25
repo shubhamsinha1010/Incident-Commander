@@ -348,6 +348,10 @@
           <label>API Base URL</label>
           <input id="api-base" type="text" value="http://localhost:8000" />
         </div>
+        <div>
+          <label for="api-token">API token</label>
+          <input id="api-token" type="password" autocomplete="off" required />
+        </div>
         <button class="btn btn-primary" type="submit" id="submit-btn">Start Investigation</button>
         <button class="demo-btn" type="button" id="demo-fill-btn">Fill demo data</button>
       </form>
@@ -371,6 +375,22 @@
 
 <script>
 const API = () => document.getElementById('api-base').value.replace(/\/$/, '');
+
+// Every call sends the token. It stays in the form field and is never stored.
+async function callApi(path, options = {}) {
+  const resp = await fetch(`${API()}/api/v1/incidents${path}`, {
+    ...options,
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${document.getElementById('api-token').value.trim()}`,
+    },
+  });
+  if (!resp.ok) {
+    const { detail } = await resp.json().catch(() => ({}));
+    throw new Error(typeof detail === 'string' ? detail : `HTTP ${resp.status}`);
+  }
+  return resp;
+}
 
 // ── Demo data fill ──────────────────────────────────────────────────────────
 document.getElementById('demo-fill-btn').addEventListener('click', () => {
@@ -397,7 +417,7 @@ function statusBadge(status) {
     resolved: 'badge-resolved',
     closed: 'badge-open',
   }[status] || 'badge-open';
-  return `<span class="badge ${cls}">${status || 'open'}</span>`;
+  return `<span class="badge ${cls}">${escHtml(status || 'open')}</span>`;
 }
 
 function now() {
@@ -409,8 +429,8 @@ function appendLog(node, msg) {
   if (!el) return;
   el.innerHTML +=
     `<div class="log-entry"><span class="log-time">${now()}</span>` +
-    `<span class="log-node">${node}</span>` +
-    `<span class="log-msg">${msg}</span></div>`;
+    `<span class="log-node">${escHtml(node)}</span>` +
+    `<span class="log-msg">${escHtml(msg)}</span></div>`;
   el.parentElement.scrollTop = el.parentElement.scrollHeight;
 }
 
@@ -424,8 +444,8 @@ function renderOutput(state, incidentId) {
 
   header.innerHTML =
     `${statusBadge(status)}` +
-    `<span class="incident-id">${incidentId}</span>` +
-    (cycles ? `<span class="cycles-badge">cycles: ${cycles}</span>` : '') +
+    `<span class="incident-id">${escHtml(incidentId)}</span>` +
+    (cycles ? `<span class="cycles-badge">cycles: ${escHtml(cycles)}</span>` : '') +
     (state.status === 'investigating'
       ? '<span class="spinner"></span>' : '');
 
@@ -468,7 +488,7 @@ function renderOutput(state, incidentId) {
           <div style="display:flex; gap:6px; flex-wrap:wrap; margin-bottom:6px">
             <span class="action-type">${escHtml(a.action_type)}</span>
             ${a.is_destructive ? '<span class="destructive-tag">⚠ Destructive</span>' : ''}
-            <span style="font-size:11px;color:var(--muted)">P${a.priority}</span>
+            <span style="font-size:11px;color:var(--muted)">P${escHtml(a.priority)}</span>
           </div>
           <div class="action-desc">${escHtml(a.description)}</div>
           <div class="action-service">${escHtml(a.service)}</div>
@@ -542,16 +562,16 @@ function renderOutput(state, incidentId) {
     if (logEl) {
       logEl.innerHTML = state.audit_trail.map(e =>
         `<div class="log-entry">
-          <span class="log-time">${(e.timestamp || '').substring(11, 19)}</span>
-          <span class="log-node">${e.agent || e.event || ''}</span>
-          <span class="log-msg">${
+          <span class="log-time">${escHtml((e.timestamp || '').substring(11, 19))}</span>
+          <span class="log-node">${escHtml(e.agent || e.event)}</span>
+          <span class="log-msg">${escHtml(
             e.decision ? `→ ${e.decision}` :
             e.event === 'resolved' ? '✓ Incident resolved' :
             e.event === 'escalated' ? '⚠ Escalated to human' :
             e.findings_count != null ? `${e.findings_count} findings` :
             e.confidence != null ? `confidence ${Math.round(e.confidence * 100)}%` :
             ''
-          }</span>
+          )}</span>
         </div>`
       ).join('');
     }
@@ -582,11 +602,7 @@ document.getElementById('incident-form').addEventListener('submit', async (e) =>
   };
 
   try {
-    const resp = await fetch(`${API()}/api/v1/incidents`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    });
+    const resp = await callApi('', { method: 'POST', body: JSON.stringify(body) });
 
     currentIncidentId = resp.headers.get('X-Incident-ID');
     document.getElementById('api-url-label').textContent =
@@ -620,7 +636,7 @@ document.getElementById('incident-form').addEventListener('submit', async (e) =>
     document.getElementById('output-body').innerHTML =
       `<div class="card" style="border-color:var(--red)20">
         <div class="card-body" style="color:var(--red)">
-          Error: ${escHtml(err.message)}. Is the API running at ${API()}?
+          Error: ${escHtml(err.message.replace(/\.$/, ''))}. Is the API running at ${escHtml(API())}?
         </div>
       </div>`;
   } finally {
@@ -634,14 +650,10 @@ async function approveAction(index) {
   if (!currentIncidentId) return;
   const notes = document.getElementById('approval-notes')?.value || '';
   try {
-    const resp = await fetch(
-      `${API()}/api/v1/incidents/${currentIncidentId}/approve`,
-      {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action_index: index, notes }),
-      }
-    );
+    const resp = await callApi(`/${currentIncidentId}/approve`, {
+      method: 'PATCH',
+      body: JSON.stringify({ action_index: index, notes }),
+    });
     appendLog('human', `✓ Approved action #${index + 1}. Resuming execution…`);
 
     const reader = resp.body.getReader();
@@ -671,7 +683,12 @@ async function approveAction(index) {
 // ── Close incident ────────────────────────────────────────────────────────────
 async function closeIncident() {
   if (!currentIncidentId) return;
-  await fetch(`${API()}/api/v1/incidents/${currentIncidentId}`, { method: 'DELETE' });
+  try {
+    await callApi(`/${currentIncidentId}`, { method: 'DELETE' });
+  } catch (err) {
+    appendLog('error', `Close failed: ${err.message}`);
+    return;
+  }
   appendLog('human', '✗ Incident closed without action.');
   currentState = { ...currentState, status: 'closed' };
   renderOutput(currentState, currentIncidentId);

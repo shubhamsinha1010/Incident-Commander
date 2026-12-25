@@ -14,7 +14,7 @@ make demo
 Starts Postgres, builds the API, waits for it to become healthy, then runs
 `scripts/demo_incident_flow.py`, which walks the full production path:
 
-1. Sends a **mock PagerDuty v3 webhook** to `POST /api/v1/webhooks/pagerduty`.
+1. Sends a **signed mock PagerDuty v3 webhook** to `POST /api/v1/webhooks/pagerduty`.
 2. Four analysts investigate **in parallel** (logs, metrics, changes, runbooks).
 3. The planner proposes a **destructive rollback**, so the graph **pauses itself**
    at the `human_approval` interrupt and persists a checkpoint.
@@ -22,7 +22,8 @@ Starts Postgres, builds the API, waits for it to become healthy, then runs
 5. The incident reaches `resolved`, and the **checkpoint history** is printed.
 
 The script exits non-zero if the incident never pauses or never resolves, so it
-doubles as a smoke test. No API key is required: the API runs with
+doubles as a smoke test. The login token and webhook secret are random for each run.
+No API key is required: the API runs with
 `LLM_PROVIDER=fake`, a deterministic offline model.
 
 Run it against a real model instead:
@@ -42,7 +43,8 @@ Against an already-running local API:
 
 ```bash
 make dev          # terminal 1
-make demo-local   # terminal 2
+# terminal 2, with the token and secret that API was started with
+API_TOKEN=... PAGERDUTY_WEBHOOK_SECRET=... make demo-local
 ```
 
 ---
@@ -128,7 +130,8 @@ which turns generic UUIDs into `log_analyst [INC-123]`.
 Fetch the trace link for an incident:
 
 ```bash
-curl -s localhost:8000/api/v1/incidents/{incident_id}/trace
+curl -s -H "Authorization: Bearer $API_TOKEN" \
+  localhost:8000/api/v1/incidents/{incident_id}/trace
 ```
 
 Returns `{"trace_url": null, "tracing_enabled": "false"}` when tracing is off,
@@ -140,6 +143,9 @@ so the endpoint is safe to call in every environment.
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
+| `API_USERS` | none | SHA-256 of each token, with a name and role. Make one with `python -m api.security alice approver` |
+| `PAGERDUTY_WEBHOOK_SECRET` | none | Checks PagerDuty's signature |
+| `DATADOG_WEBHOOK_TOKEN` | none | Must match the `X-Webhook-Token` header set in Datadog |
 | `LLM_PROVIDER` | `openai` | `fake` runs offline and deterministically |
 | `OPENAI_API_KEY` | — | Required when `LLM_PROVIDER=openai` |
 | `LLM_MODEL` | `gpt-4o-mini` | Model name |
@@ -170,6 +176,8 @@ The integration suite covers what unit tests structurally cannot:
 |------|--------|
 | `tests/integration/test_graph_semantics.py` | Fan-out concurrency, reducer merges, interrupt/resume, thread isolation |
 | `tests/integration/test_persistence_wiring.py` | Durable vs in-memory graph selection, settings resolution |
+| `tests/integration/test_risk_policy.py` | Risk decided in code, executor limited to the approved action |
+| `tests/unit/api/test_security.py` | Tokens, roles, webhook signatures, repeated alerts, approving twice |
 | `tests/integration/test_graph_routing.py` | Routing decisions and escalation |
 
 Notable cases worth knowing about:
@@ -209,7 +217,9 @@ Notable cases worth knowing about:
 - [ ] `LLM_PROVIDER=openai` with a funded key
 - [ ] LangSmith tracing enabled
 - [ ] `ENVIRONMENT=production` (restricts CORS)
-- [ ] `API_SECRET_KEY` changed from the default
+- [ ] `API_USERS` holds one token per person, and only people who may approve are `approver`
+- [ ] Webhook secrets set for the alert sources in use
+- [ ] HTTPS in front of the API, since tokens travel in a header
 - [ ] Real backends implemented behind `tools/base.py` interfaces
 - [ ] Idempotency keys honoured by the rollback adapter
 - [ ] `make test` green in CI

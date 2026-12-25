@@ -39,6 +39,10 @@ services:
       # LLM_PROVIDER=openai (plus OPENAI_API_KEY) to run against a real model.
       LLM_PROVIDER: ${LLM_PROVIDER:-fake}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      # Who may call the API. Empty refuses everyone. "make demo" fills these in.
+      API_USERS: ${API_USERS:-}
+      PAGERDUTY_WEBHOOK_SECRET: ${PAGERDUTY_WEBHOOK_SECRET:-}
+      DATADOG_WEBHOOK_TOKEN: ${DATADOG_WEBHOOK_TOKEN:-}
       LANGCHAIN_TRACING_V2: ${LANGCHAIN_TRACING_V2:-false}
       LANGCHAIN_API_KEY: ${LANGCHAIN_API_KEY:-}
       LANGCHAIN_PROJECT: ${LANGCHAIN_PROJECT:-incident-commander}
@@ -66,6 +70,9 @@ services:
     depends_on:
       api:
         condition: service_healthy
+    environment:
+      API_TOKEN: ${API_TOKEN:-}
+      PAGERDUTY_WEBHOOK_SECRET: ${PAGERDUTY_WEBHOOK_SECRET:-}
     command: ["python", "scripts/demo_incident_flow.py", "--base-url", "http://api:8000"]
     restart: "no"
 

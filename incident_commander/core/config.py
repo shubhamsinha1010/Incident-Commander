@@ -4,9 +4,15 @@ Single source of truth for all config — never read os.environ directly elsewhe
 """
 
 from functools import lru_cache
+from typing import Literal
 
-from pydantic import Field, field_validator
+from pydantic import BaseModel, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class ApiUser(BaseModel):
+    name: str
+    role: Literal["viewer", "approver"]
 
 
 class Settings(BaseSettings):
@@ -14,6 +20,7 @@ class Settings(BaseSettings):
         env_file=".env",
         env_file_encoding="utf-8",
         case_sensitive=False,
+        env_ignore_empty=True,
         extra="ignore",
     )
 
@@ -43,7 +50,13 @@ class Settings(BaseSettings):
     api_host: str = Field(default="0.0.0.0")
     api_port: int = Field(default=8000, ge=1, le=65535)
     api_debug: bool = Field(default=False)
-    api_secret_key: str = Field(default="change-me-in-production")
+
+    # Access. All empty by default, which refuses every request. See api/security.py.
+    api_users: dict[str, ApiUser] = Field(
+        default_factory=dict, description="SHA-256 of each person's token -> name and role"
+    )
+    pagerduty_webhook_secret: str = Field(default="")
+    datadog_webhook_token: str = Field(default="")
 
     # LangSmith
     langchain_tracing_v2: bool = Field(default=False)

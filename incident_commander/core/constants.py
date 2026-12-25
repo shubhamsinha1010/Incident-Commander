@@ -38,6 +38,10 @@ class RoutingDecision(StrEnum):
     ESCALATE = "escalate"
 
 
+# The only actions that may run without a person. Decided here, never by the model:
+# a new action type counts as risky until someone adds it to this list.
+SAFE_ACTIONS = frozenset({"investigate_more", "escalate"})
+
 # Graph node names — kept in constants to avoid magic strings across edge definitions
 NODE_SUPERVISOR = "supervisor"
 NODE_LOG_ANALYST = "log_analyst"

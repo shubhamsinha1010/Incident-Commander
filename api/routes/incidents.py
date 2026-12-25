@@ -11,12 +11,17 @@ Endpoints:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import uuid
 from collections.abc import AsyncGenerator
-from typing import Any
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime
+from typing import Annotated, Any
+from weakref import WeakValueDictionary
 
-from fastapi import APIRouter, HTTPException, status
+import psycopg
+from fastapi import APIRouter, Depends, HTTPException, status
 from sse_starlette.sse import EventSourceResponse
 
 from api.runtime import get_runtime_graph
@@ -26,7 +31,8 @@ from api.schemas.incident import (
     IncidentStatusResponse,
 )
 from api.schemas.webhook import EditPlanRequest
-from incident_commander.core.config import get_settings
+from api.security import approver, current_user
+from incident_commander.core.config import ApiUser, get_settings
 from incident_commander.core.constants import IncidentStatus
 from incident_commander.core.exceptions import IncidentNotFoundError
 from incident_commander.core.logging import get_logger
@@ -34,8 +40,14 @@ from incident_commander.core.state import initial_state
 from incident_commander.graphs.supervisor import graph
 from incident_commander.services.tracing import get_langsmith_run_url, thread_config
 
-router = APIRouter(prefix="/incidents", tags=["incidents"])
+router = APIRouter(
+    prefix="/incidents", tags=["incidents"], dependencies=[Depends(current_user)]
+)
 logger = get_logger(__name__)
+
+Approver = Annotated[ApiUser, Depends(approver)]
+
+_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
 
 # --------------------------------------------------------------------------- #
@@ -60,6 +72,34 @@ def _config(incident_id: str) -> dict[str, Any]:
     # Tag the run so LangSmith groups every step of an incident under one thread.
     config.update(thread_config(incident_id))
     return config
+
+
+@asynccontextmanager
+async def incident_lock(incident_id: str) -> AsyncGenerator[None, None]:
+    """One lock per incident. Hold it from reading the state until the change is saved.
+
+    Without it, two people approving at the same moment would both see "waiting" and the
+    action would run twice. The first lock covers this process. With Postgres, an advisory
+    lock covers the other replicas too, and is released if this one dies.
+    """
+    async with _locks.setdefault(incident_id, asyncio.Lock()):
+        settings = get_settings()
+        if not settings.postgres_enabled:
+            yield
+            return
+        async with await psycopg.AsyncConnection.connect(settings.database_url) as conn:
+            await conn.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (incident_id,)
+            )
+            yield
+
+
+def _require_waiting(state: dict[str, Any]) -> None:
+    """Approving a finished incident would run its action a second time."""
+    if state.get("status") != IncidentStatus.AWAITING_APPROVAL:
+        raise HTTPException(
+            409, f"This incident is '{state.get('status')}', not waiting for approval."
+        )
 
 
 async def _get_state(incident_id: str) -> dict[str, Any]:
@@ -161,60 +201,75 @@ async def get_incident(incident_id: str) -> IncidentStatusResponse:
         proposed_actions=state.get("proposed_actions", []),
         diagnosis=state.get("diagnosis", ""),
         confidence=state.get("confidence", 0.0),
+        approved_by=state.get("approved_by", ""),
     )
 
 
 @router.patch("/{incident_id}/approve", status_code=status.HTTP_202_ACCEPTED)
 async def approve_action(
-    incident_id: str, body: ApproveActionRequest
+    incident_id: str, body: ApproveActionRequest, user: Approver
 ) -> EventSourceResponse:
     """Submit human approval for a proposed action and resume execution.
 
     HITL resume pattern:
-      1. Validates the action index against current state.
+      1. Checks that the incident is waiting and the action index exists.
       2. Injects approved_action into the checkpoint via update_state().
       3. Re-invokes the graph (input=None) — resumes from the checkpoint.
       4. Streams state updates as SSE until the graph terminates.
     """
-    try:
-        state = await _get_state(incident_id)
-    except IncidentNotFoundError:
-        raise HTTPException(status_code=404, detail=f"Incident '{incident_id}' not found.")
+    async with incident_lock(incident_id):
+        try:
+            state = await _get_state(incident_id)
+        except IncidentNotFoundError:
+            raise HTTPException(status_code=404, detail=f"Incident '{incident_id}' not found.")
+        _require_waiting(state)
 
-    proposed_actions = state.get("proposed_actions", [])
-    if body.action_index >= len(proposed_actions):
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                f"action_index {body.action_index} out of range. "
-                f"{len(proposed_actions)} actions available (0-indexed)."
-            ),
+        proposed_actions = state.get("proposed_actions", [])
+        if body.action_index >= len(proposed_actions):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"action_index {body.action_index} out of range. "
+                    f"{len(proposed_actions)} actions available (0-indexed)."
+                ),
+            )
+
+        approved_action = proposed_actions[body.action_index]
+        config = _config(incident_id)
+
+        logger.info(
+            "incident.approved",
+            incident_id=incident_id,
+            action=approved_action.get("action_type"),
+            approved_by=user.name,
+            notes=body.notes,
         )
 
-    approved_action = proposed_actions[body.action_index]
-    config = _config(incident_id)
-
-    logger.info(
-        "incident.approved",
-        incident_id=incident_id,
-        action=approved_action.get("action_type"),
-        notes=body.notes,
-    )
-
-    # as_node is explicit because node inference is ambiguous whenever several
-    # nodes wrote at the same version — which this graph does on every analyst
-    # fan-out. Attributing the update to human_approval is also exactly right:
-    # the human decision *is* that node's result, so the resume follows its
-    # outgoing edge to the executor.
-    await _graph().aupdate_state(
-        config,
-        {
-            "approved_action": approved_action,
-            "approval_notes": body.notes,
-            "status": IncidentStatus.REMEDIATING,
-        },
-        as_node="human_approval",
-    )
+        # as_node is explicit because node inference is ambiguous whenever several
+        # nodes wrote at the same version — which this graph does on every analyst
+        # fan-out. Attributing the update to human_approval is also exactly right:
+        # the human decision *is* that node's result, so the resume follows its
+        # outgoing edge to the executor.
+        await _graph().aupdate_state(
+            config,
+            {
+                "approved_action": approved_action,
+                "approval_notes": body.notes,
+                "approved_by": user.name,
+                "status": IncidentStatus.REMEDIATING,
+                "audit_trail": [
+                    {
+                        "agent": "human",
+                        "timestamp": datetime.now(tz=UTC).isoformat(),
+                        "decision": "approved",
+                        "action": approved_action.get("action_type"),
+                        "approved_by": user.name,
+                        "notes": body.notes,
+                    }
+                ],
+            },
+            as_node="human_approval",
+        )
 
     return EventSourceResponse(
         _state_event_stream(incident_id, input_state=None),
@@ -277,14 +332,25 @@ async def stream_tokens(incident_id: str) -> EventSourceResponse:
     Unlike the state-snapshot stream, this yields individual tokens as the
     LLM produces them — enabling real-time word-by-word display in a frontend.
     Only useful while the graph is actively running.
+
+    Streaming resumes the graph, so it is refused once a person or the executor is involved.
+    Otherwise reading the stream could skip the pause or run an approved action again.
     """
+    try:
+        state = await _get_state(incident_id)
+    except IncidentNotFoundError:
+        raise HTTPException(status_code=404, detail=f"Incident '{incident_id}' not found.")
+    if state.get("status") in (IncidentStatus.AWAITING_APPROVAL, IncidentStatus.REMEDIATING):
+        raise HTTPException(409, f"This incident is '{state.get('status')}'.")
     return EventSourceResponse(
         _token_stream(incident_id, input_state=None),
     )
 
 
 @router.patch("/{incident_id}/edit-plan", status_code=200)
-async def edit_plan(incident_id: str, body: EditPlanRequest) -> dict[str, Any]:
+async def edit_plan(
+    incident_id: str, body: EditPlanRequest, user: Approver
+) -> dict[str, Any]:
     """Modify a proposed action before approving it.
 
     This completes the full HITL contract:
@@ -297,37 +363,40 @@ async def edit_plan(incident_id: str, body: EditPlanRequest) -> dict[str, Any]:
     Example: change a generic 'rollback to previous' into
              'rollback to v2.1.0 specifically'.
     """
-    try:
-        state = await _get_state(incident_id)
-    except IncidentNotFoundError:
-        raise HTTPException(status_code=404, detail=f"Incident '{incident_id}' not found.")
+    async with incident_lock(incident_id):
+        try:
+            state = await _get_state(incident_id)
+        except IncidentNotFoundError:
+            raise HTTPException(status_code=404, detail=f"Incident '{incident_id}' not found.")
+        _require_waiting(state)
 
-    proposed_actions: list[dict[str, Any]] = list(state.get("proposed_actions", []))
-    if body.action_index >= len(proposed_actions):
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                f"action_index {body.action_index} out of range. "
-                f"{len(proposed_actions)} actions available (0-indexed)."
-            ),
+        proposed_actions: list[dict[str, Any]] = list(state.get("proposed_actions", []))
+        if body.action_index >= len(proposed_actions):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"action_index {body.action_index} out of range. "
+                    f"{len(proposed_actions)} actions available (0-indexed)."
+                ),
+            )
+
+        updated_action = {**proposed_actions[body.action_index], **body.updates}
+        proposed_actions[body.action_index] = updated_action
+
+        config = _config(incident_id)
+        # Attributed to the planner, not human_approval: the plan changed but nobody
+        # has approved it yet. Re-running the planner's routing keeps a destructive
+        # action parked at the approval gate instead of releasing it to the executor.
+        await _graph().aupdate_state(
+            config, {"proposed_actions": proposed_actions}, as_node="planner"
         )
-
-    updated_action = {**proposed_actions[body.action_index], **body.updates}
-    proposed_actions[body.action_index] = updated_action
-
-    config = _config(incident_id)
-    # Attributed to the planner, not human_approval: the plan changed but nobody
-    # has approved it yet. Re-running the planner's routing keeps a destructive
-    # action parked at the approval gate instead of releasing it to the executor.
-    await _graph().aupdate_state(
-        config, {"proposed_actions": proposed_actions}, as_node="planner"
-    )
 
     logger.info(
         "incident.plan_edited",
         incident_id=incident_id,
         action_index=body.action_index,
         updates=body.updates,
+        edited_by=user.name,
         notes=body.notes,
     )
     return {
@@ -354,17 +423,18 @@ async def get_trace_url(incident_id: str) -> dict[str, str | None]:
 
 
 @router.delete("/{incident_id}", status_code=200)
-async def close_incident(incident_id: str) -> dict[str, str]:
+async def close_incident(incident_id: str, user: Approver) -> dict[str, str]:
     """Close an incident without executing any action."""
-    try:
-        await _get_state(incident_id)
-    except IncidentNotFoundError:
-        raise HTTPException(status_code=404, detail="Incident not found.")
+    async with incident_lock(incident_id):
+        try:
+            await _get_state(incident_id)
+        except IncidentNotFoundError:
+            raise HTTPException(status_code=404, detail="Incident not found.")
 
-    # Attributed to resolve, whose only edge is END: closing an incident ends the
-    # workflow rather than leaving a node queued to run.
-    await _graph().aupdate_state(
-        _config(incident_id), {"status": IncidentStatus.CLOSED}, as_node="resolve"
-    )
-    logger.info("incident.closed", incident_id=incident_id)
+        # Attributed to resolve, whose only edge is END: closing an incident ends the
+        # workflow rather than leaving a node queued to run.
+        await _graph().aupdate_state(
+            _config(incident_id), {"status": IncidentStatus.CLOSED}, as_node="resolve"
+        )
+    logger.info("incident.closed", incident_id=incident_id, closed_by=user.name)
     return {"incident_id": incident_id, "status": IncidentStatus.CLOSED}

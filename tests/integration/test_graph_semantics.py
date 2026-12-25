@@ -209,6 +209,7 @@ class TestInterruptAndResume:
             config,
             {
                 "approved_action": approved,
+                "approved_by": "alice",
                 "approval_notes": "Approved by on-call.",
                 "status": IncidentStatus.REMEDIATING,
             },
@@ -232,6 +233,7 @@ class TestInterruptAndResume:
             config,
             {
                 "approved_action": paused["proposed_actions"][0],
+                "approved_by": "alice",
                 "status": IncidentStatus.REMEDIATING,
             },
         )
@@ -258,7 +260,11 @@ class TestInterruptAndResume:
         approved = snapshot.values["proposed_actions"][0]
         second_graph.update_state(
             config,
-            {"approved_action": approved, "status": IncidentStatus.REMEDIATING},
+            {
+                "approved_action": approved,
+                "approved_by": "alice",
+                "status": IncidentStatus.REMEDIATING,
+            },
         )
         final = await second_graph.ainvoke(None, config=config)
 

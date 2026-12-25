@@ -38,7 +38,7 @@ resume → resolved**, finishing with the persisted checkpoint history.
     resumed ->             remediating
     resumed ->             resolved
 [7] Checkpoint history (durable, replayable)
-    checkpoints saved      9
+    checkpoints saved      7
 ```
 
 It needs no secrets: the API runs with `LLM_PROVIDER=fake`, a deterministic
@@ -46,7 +46,7 @@ offline model, so the demo is reproducible and works on a fresh clone. Use a rea
 model with `LLM_PROVIDER=openai OPENAI_API_KEY=sk-... make demo`, and remap ports
 with `API_HOST_PORT=8010 POSTGRES_HOST_PORT=5442 make demo` if 8000/5432 are taken.
 
-The API in this demo runs on the **Postgres** checkpointer, so those 9 checkpoints
+The API in this demo runs on the **Postgres** checkpointer, so those 7 checkpoints
 are genuinely durable — the pause survives a restart.
 
 The script exits non-zero unless the incident pauses for approval *and* reaches
@@ -109,6 +109,7 @@ incident-commander/
 ├── api/
 │   ├── app.py                 # FastAPI factory + lifespan
 │   ├── middleware/logging.py  # structured request logging
+│   ├── security.py            # tokens, roles, webhook signatures
 │   ├── routes/
 │   │   ├── health.py
 │   │   └── incidents.py       # CRUD + approve + SSE stream
@@ -132,13 +133,15 @@ incident-commander/
 
 ```bash
 # 1. Clone and install
-git clone https://github.com/shubhamsinha1010/LangGraph-project.git
-cd LangGraph-project
+git clone https://github.com/shubhamsinha1010/Incident-Commander.git
+cd Incident-Commander
 pip install -e ".[dev]"
 
 # 2. Configure
 cp .env.example .env
-# Set OPENAI_API_KEY in .env
+# Set OPENAI_API_KEY in .env, then make yourself a token
+# and put the API_USERS line it prints in .env:
+python -m api.security alice approver
 
 # 3. Run the API
 make dev
@@ -151,8 +154,11 @@ open http://localhost:8000/docs
 ### Trigger an incident (curl)
 
 ```bash
+API_TOKEN=<your-token>
+
 # Start an incident — returns SSE stream
 curl -N -X POST http://localhost:8000/api/v1/incidents \
+  -H "Authorization: Bearer $API_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{
     "title": "checkout-api: high error rate (18%)",
@@ -167,9 +173,25 @@ curl -N -X POST http://localhost:8000/api/v1/incidents \
 INCIDENT_ID=<paste-id-here>
 
 curl -X PATCH http://localhost:8000/api/v1/incidents/$INCIDENT_ID/approve \
+  -H "Authorization: Bearer $API_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"action_index": 0, "notes": "Looks good, proceed with rollback."}'
 ```
+
+---
+
+## Who can do what
+
+- **The code decides what is risky.** Only `investigate_more` and `escalate` run without a
+  person. The model's own opinion is ignored, since text in a log line could influence it.
+- **Approving needs a named person.** Every incident route needs a token. A `viewer` can read
+  and start investigations. Only an `approver` can approve, edit or close, and the name is
+  saved with the incident.
+- **The executor gets only what was approved.** Rollback tools exist only for an approved
+  rollback, and only for that service. `ROLLBACK_ENABLED=false` switches them off.
+- **Webhooks are checked.** PagerDuty's signature, or a shared token for Datadog. A repeated
+  alert doesn't start a second investigation.
+- **Closed by default.** With no users or secrets set, every request is refused.
 
 ---
 

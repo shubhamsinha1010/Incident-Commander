@@ -58,8 +58,8 @@ def _analyst_mock(output_cls, findings: list[str]) -> MagicMock:
 def _planner_mock(destructive: bool = True) -> MagicMock:
     actions = [
         ProposedAction(
-            action_type="rollback",
-            description="Rollback payments-svc",
+            action_type="rollback" if destructive else "investigate_more",
+            description="Rollback payments-svc" if destructive else "Watch payments-svc",
             service="payments-svc",
             is_destructive=destructive,
             priority=1,
@@ -164,6 +164,7 @@ class TestGraphRouting:
             config,
             {
                 "approved_action": proposed[0],
+                "approved_by": "alice",
                 "approval_notes": "Approved.",
                 "status": IncidentStatus.REMEDIATING,
             },

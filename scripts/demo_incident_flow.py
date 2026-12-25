@@ -4,11 +4,12 @@
 Run against a live API (Docker Compose starts one for you):
 
     make demo                       # compose: postgres + api + this script
-    python scripts/demo_incident_flow.py --base-url http://localhost:8000
+    API_TOKEN=... PAGERDUTY_WEBHOOK_SECRET=... \\
+        python scripts/demo_incident_flow.py --base-url http://localhost:8000
 
 The script exercises the full production path an SRE would hit:
 
-  1. POST a PagerDuty v3 webhook, exactly as PagerDuty would send it.
+  1. POST a signed PagerDuty v3 webhook, the way PagerDuty sends it.
   2. Poll until the graph pauses itself at the ``human_approval`` interrupt.
   3. Show the diagnosis and the destructive action awaiting sign-off.
   4. Approve it (``update_state`` + resume) and stream the remaining steps.
@@ -22,7 +23,10 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
+import hmac
 import json
+import os
 import sys
 import uuid
 from typing import Any
@@ -57,24 +61,23 @@ def fail(message: str) -> None:
 def pagerduty_payload(dedup_key: str) -> dict[str, Any]:
     """A trimmed PagerDuty v3 webhook body for a high-urgency incident."""
     return {
-        "messages": [
-            {
-                "event": "incident.triggered",
-                "incident": {
-                    "id": dedup_key,
-                    "title": "checkout-api error rate 18% (SLO 5%)",
-                    "urgency": "high",
-                    "service": {"id": "PSVC001", "summary": "checkout-api"},
-                    "body": {
-                        "details": (
-                            "checkout-api is returning 503s. Error rate 18%, "
-                            "p99 latency 2400ms. Started ~15 minutes after the "
-                            "most recent deploy."
-                        )
-                    },
+        "event": {
+            "event_type": "incident.triggered",
+            "resource_type": "incident",
+            "data": {
+                "id": dedup_key,
+                "title": "checkout-api error rate 18% (SLO 5%)",
+                "urgency": "high",
+                "service": {"id": "PSVC001", "summary": "checkout-api"},
+                "body": {
+                    "details": (
+                        "checkout-api is returning 503s. Error rate 18%, "
+                        "p99 latency 2400ms. Started ~15 minutes after the "
+                        "most recent deploy."
+                    )
                 },
-            }
-        ]
+            },
+        }
     }
 
 
@@ -97,9 +100,11 @@ async def wait_for_api(client: httpx.AsyncClient, attempts: int = 60) -> None:
 
 async def trigger_alert(client: httpx.AsyncClient) -> str:
     dedup_key = uuid.uuid4().hex[:8]
-    resp = await client.post(
-        f"{API}/webhooks/pagerduty", json=pagerduty_payload(dedup_key)
-    )
+    body = json.dumps(pagerduty_payload(dedup_key)).encode()
+    secret = os.environ["PAGERDUTY_WEBHOOK_SECRET"].encode()
+    signature = hmac.new(secret, body, hashlib.sha256).hexdigest()
+    headers = {"X-PagerDuty-Signature": f"v1={signature}", "Content-Type": "application/json"}
+    resp = await client.post(f"{API}/webhooks/pagerduty", content=body, headers=headers)
     if resp.status_code != 202:
         fail(f"Webhook rejected: {resp.status_code} {resp.text}")
 
@@ -174,7 +179,8 @@ async def run_demo(base_url: str) -> None:
     print(f"Target: {base_url}")
 
     timeout = httpx.Timeout(10.0, read=180.0)
-    async with httpx.AsyncClient(base_url=base_url, timeout=timeout) as client:
+    headers = {"Authorization": f"Bearer {os.environ['API_TOKEN']}"}
+    async with httpx.AsyncClient(base_url=base_url, timeout=timeout, headers=headers) as client:
         step(1, "Waiting for the API")
         await wait_for_api(client)
 
@@ -203,6 +209,7 @@ async def run_demo(base_url: str) -> None:
         resp = await client.get(f"{API}/incidents/{incident_id}")
         final = resp.json()
         detail("status", final["status"])
+        detail("approved by", final["approved_by"])
 
         step(7, "Checkpoint history (durable, replayable)")
         await show_history(client, incident_id)
@@ -218,6 +225,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base-url", default=DEFAULT_BASE_URL, help="API base URL")
     args = parser.parse_args()
+    missing = [v for v in ("API_TOKEN", "PAGERDUTY_WEBHOOK_SECRET") if not os.environ.get(v)]
+    if missing:
+        parser.error(f"set {' and '.join(missing)} to the values the API was started with")
     asyncio.run(run_demo(args.base_url.rstrip("/")))
 
 

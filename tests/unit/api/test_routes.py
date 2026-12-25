@@ -18,6 +18,7 @@ from incident_commander.core.constants import IncidentSeverity, IncidentStatus
 from incident_commander.core.state import initial_state
 from incident_commander.graphs.supervisor import graph
 from incident_commander.services.checkpointer import get_sync_checkpointer
+from tests.conftest import APPROVER
 
 
 @pytest.fixture()
@@ -28,7 +29,7 @@ def app():
 @pytest.fixture()
 async def client(app):
     async with AsyncClient(
-        transport=ASGITransport(app=app), base_url="http://test"
+        transport=ASGITransport(app=app), base_url="http://test", headers=APPROVER
     ) as c:
         yield c
 

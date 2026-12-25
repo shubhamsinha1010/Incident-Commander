@@ -39,6 +39,7 @@ def approved_state() -> dict:
             "is_destructive": True,
         },
         "approval_notes": "Approved.",
+        "approved_by": "alice",
         "status": IncidentStatus.REMEDIATING,
     }
 
