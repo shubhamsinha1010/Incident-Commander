@@ -61,10 +61,11 @@ class IncidentState:
     change_findings: Annotated[list[str], _merge_findings]
     runbook_findings: Annotated[list[str], _merge_findings]
 
-    # Planner outputs
+    # Planner outputs. No append rule on proposed_actions: a new plan or an edit replaces the
+    # old one, so the action a person approves by position is the one they were shown.
     diagnosis: str
     confidence: float
-    proposed_actions: Annotated[list[dict[str, Any]], operator.add]
+    proposed_actions: list[dict[str, Any]]
 
     # HITL approval
     approved_action: dict[str, Any] | None
@@ -102,7 +103,7 @@ class IncidentStateDict(TypedDict, total=False):
     runbook_findings: Annotated[list[str], _merge_findings]
     diagnosis: str
     confidence: float
-    proposed_actions: Annotated[list[dict[str, Any]], operator.add]
+    proposed_actions: list[dict[str, Any]]
     approved_action: dict[str, Any] | None
     approval_notes: str
     approved_by: str

@@ -25,18 +25,14 @@ from incident_commander.services.memory_store import (
     IncidentMemoryEntry,
     record_incident_resolution,
 )
-from incident_commander.tools.langchain_tools import DESTRUCTIVE_TOOLS
+from incident_commander.tools.langchain_tools import DESTRUCTIVE_TOOLS, rollback_to_version
 
 logger = get_logger(__name__)
 
 
-def _only_for(
-    tool: BaseTool, service: str, incident_id: str
-) -> RunnableLambda[dict[str, Any], Any]:
-    """Run the tool on the approved service, whatever service the model asks for."""
-    return RunnableLambda(
-        lambda args: tool.invoke({**args, "service": service, "task_id": incident_id})
-    )
+def _pinned(tool: BaseTool, approved: dict[str, str]) -> RunnableLambda[dict[str, Any], Any]:
+    """Run the tool with the approved values, whatever values the model asks for."""
+    return RunnableLambda(lambda args: tool.invoke({**args, **approved}))
 
 
 async def _run_with_model(
@@ -44,9 +40,13 @@ async def _run_with_model(
 ) -> ExecutorOutput:
     messages: list[BaseMessage] = []
     if can_rollback:
-        service = str(approved_action.get("service"))
-        tool_map = {t.name: _only_for(t, service, incident_id) for t in DESTRUCTIVE_TOOLS}
-        tool_llm = get_llm().bind_tools(DESTRUCTIVE_TOOLS)
+        pinned = {"service": str(approved_action.get("service")), "task_id": incident_id}
+        tools = DESTRUCTIVE_TOOLS
+        if version := approved_action.get("version"):
+            pinned["version"] = version
+            tools = [rollback_to_version]  # "previous" may be a different version
+        tool_map = {t.name: _pinned(t, pinned) for t in tools}
+        tool_llm = get_llm().bind_tools(tools)
 
         messages = await run_tool_loop(
             llm=tool_llm,
@@ -58,6 +58,7 @@ async def _run_with_model(
                         f"**Action type:** {approved_action.get('action_type')}\n"
                         f"**Description:** {approved_action.get('description')}\n"
                         f"**Service:** {approved_action.get('service')}\n"
+                        f"{f'**Version:** {version}' if version else ''}\n"
                         f"**Incident ID (use as task_id):** {incident_id}\n"
                         f"**Approval notes:** {state.get('approval_notes', 'None')}"
                     )

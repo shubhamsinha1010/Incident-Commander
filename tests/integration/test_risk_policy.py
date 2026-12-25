@@ -26,9 +26,9 @@ def action(action_type: str = "rollback", service: str = "checkout-api") -> dict
     }
 
 
-def eager_model(**args: str) -> MagicMock:
+def eager_model(tool: str = "rollback_to_previous_version", **args: str) -> MagicMock:
     """A model that always tries to roll back, whatever it was asked to do."""
-    call = {"name": "rollback_to_previous_version", "args": args, "id": "call-1"}
+    call = {"name": tool, "args": args, "id": "call-1"}
     model = MagicMock()
     model.bind_tools.return_value.ainvoke = AsyncMock(
         side_effect=[AIMessage(content="", tool_calls=[call]), AIMessage(content="done")]
