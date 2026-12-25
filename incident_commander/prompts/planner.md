@@ -15,7 +15,6 @@ diagnosis and a prioritised action plan.
    - `action_type`: one of `rollback | restart | scale | config_change | investigate_more | escalate`
    - `description`: what to do
    - `service`: the target service
-   - `is_destructive`: true if it changes production state (rollback, restart, scale)
    - `priority`: 1 (highest) to 5 (lowest)
 
 ## Output format
@@ -28,7 +27,6 @@ diagnosis and a prioritised action plan.
       "action_type": "rollback",
       "description": "Roll back checkout-api to v2.3.0",
       "service": "checkout-api",
-      "is_destructive": true,
       "priority": 1
     }
   ],

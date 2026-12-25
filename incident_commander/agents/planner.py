@@ -77,6 +77,7 @@ async def planner_node(state: dict[str, Any]) -> dict[str, Any]:
         "routing_decision": routing,
         "approved_action": auto_approved,
         "approval_notes": "auto-approved (non-destructive)" if auto_approved else "",
+        "approved_by": "",  # a new plan needs a new approval
         "status": (
             IncidentStatus.AWAITING_APPROVAL
             if routing == RoutingDecision.AWAIT_APPROVAL

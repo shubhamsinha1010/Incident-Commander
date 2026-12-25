@@ -29,6 +29,10 @@ def configure_tracing() -> None:
     """Enable LangSmith tracing by setting the required environment variables.
 
     Called once at FastAPI startup (lifespan). Safe to call multiple times.
+
+    Both the legacy ``LANGCHAIN_*`` and current ``LANGSMITH_*`` variable names are
+    set, because langsmith>=0.2 reads the latter while older LangChain releases
+    still look for the former.
     """
     settings = get_settings()
     if not settings.langchain_tracing_v2:
@@ -41,7 +45,25 @@ def configure_tracing() -> None:
     os.environ["LANGCHAIN_TRACING_V2"] = "true"
     os.environ["LANGCHAIN_API_KEY"] = settings.langchain_api_key
     os.environ["LANGCHAIN_PROJECT"] = settings.langchain_project
+    os.environ["LANGSMITH_TRACING"] = "true"
+    os.environ["LANGSMITH_API_KEY"] = settings.langchain_api_key
+    os.environ["LANGSMITH_PROJECT"] = settings.langchain_project
     logger.info("tracing.enabled", project=settings.langchain_project)
+
+
+def thread_config(incident_id: str) -> dict[str, Any]:
+    """Return config fragments that group an incident's runs in LangSmith.
+
+    Every graph call for an incident shares one ``thread_id``. Mirroring that id
+    into run metadata is what makes the trace URL from
+    :func:`get_langsmith_run_url` resolve to a single incident timeline instead of
+    a flat list of unrelated runs.
+    """
+    return {
+        "run_name": f"incident {incident_id}",
+        "tags": ["incident-commander", f"incident:{incident_id}"],
+        "metadata": {"incident_id": incident_id, "thread_id": incident_id},
+    }
 
 
 def run_name_config(node_name: str, incident_id: str) -> RunnableConfig:

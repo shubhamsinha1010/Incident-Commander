@@ -2,8 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
+import json
+from collections.abc import Iterator
+from typing import Any
+
 import pytest
 
+from incident_commander.core.config import get_settings
 from incident_commander.core.constants import IncidentSeverity, IncidentStatus
 from incident_commander.core.state import initial_state
 from incident_commander.services.backends import Backends, override_backends
@@ -15,6 +22,38 @@ from incident_commander.tools.fake_adapters import (
     FakeRollbackBackend,
     FakeRunbookBackend,
 )
+
+APPROVER = {"Authorization": "Bearer alice-token"}
+VIEWER = {"Authorization": "Bearer vic-token"}
+PAGERDUTY_SECRET = "pagerduty-test-secret"
+DATADOG_TOKEN = "datadog-test-token"
+
+
+def sign_pagerduty(payload: dict[str, Any], *secrets: str) -> dict[str, Any]:
+    """Body and headers as PagerDuty would send them."""
+    body = json.dumps(payload).encode()
+    marks = [
+        f"v1={hmac.new(s.encode(), body, hashlib.sha256).hexdigest()}"
+        for s in secrets or (PAGERDUTY_SECRET,)
+    ]
+    headers = {"X-PagerDuty-Signature": ",".join(marks), "Content-Type": "application/json"}
+    return {"content": body, "headers": headers}
+
+
+@pytest.fixture(autouse=True)
+def test_credentials(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Two people, both webhook secrets and the offline model, for tests only."""
+    users = {
+        hashlib.sha256(b"alice-token").hexdigest(): {"name": "alice", "role": "approver"},
+        hashlib.sha256(b"vic-token").hexdigest(): {"name": "vic", "role": "viewer"},
+    }
+    monkeypatch.setenv("LLM_PROVIDER", "fake")  # never call a real model from a test
+    monkeypatch.setenv("API_USERS", json.dumps(users))
+    monkeypatch.setenv("PAGERDUTY_WEBHOOK_SECRET", PAGERDUTY_SECRET)
+    monkeypatch.setenv("DATADOG_WEBHOOK_TOKEN", DATADOG_TOKEN)
+    get_settings.cache_clear()
+    yield
+    get_settings.cache_clear()
 
 
 @pytest.fixture()

@@ -4,19 +4,24 @@ Uses the factory pattern (create_app) so tests can create isolated app
 instances without starting a real server.
 """
 
-from contextlib import asynccontextmanager
+from collections.abc import AsyncGenerator
+from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
-from typing import AsyncGenerator
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from api.middleware.logging import RequestLoggingMiddleware
 from api.routes import health, incidents, webhooks
+from api.runtime import clear_runtime_graph, set_runtime_graph
 from incident_commander.core.config import get_settings
 from incident_commander.core.logging import configure_logging, get_logger
+from incident_commander.graphs.supervisor import build_graph
+from incident_commander.services.checkpointer import (
+    get_async_checkpointer,
+    get_async_store,
+)
 from incident_commander.services.tracing import configure_tracing
 
 logger = get_logger(__name__)
@@ -27,13 +32,30 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     settings = get_settings()
     configure_logging(settings.log_level)
     configure_tracing()
-    logger.info(
-        "app.startup",
-        environment=settings.environment,
-        checkpoint_backend=settings.checkpoint_backend,
-        tracing=settings.langchain_tracing_v2,
-    )
-    yield
+
+    async with AsyncExitStack() as stack:
+        if settings.postgres_enabled:
+            # Compile a second graph against durable storage so paused approvals
+            # survive restarts and any replica can resume any incident thread.
+            checkpointer = await stack.enter_async_context(get_async_checkpointer())
+            store = await stack.enter_async_context(get_async_store())
+            set_runtime_graph(build_graph(checkpointer=checkpointer, store=store))
+            logger.info("app.graph_backend", backend="postgres", durable=True)
+        else:
+            logger.info("app.graph_backend", backend="memory", durable=False)
+
+        logger.info(
+            "app.startup",
+            environment=settings.environment,
+            checkpoint_backend=settings.checkpoint_backend,
+            llm_provider=settings.llm_provider,
+            tracing=settings.langchain_tracing_v2,
+        )
+        try:
+            yield
+        finally:
+            clear_runtime_graph()
+
     logger.info("app.shutdown")
 
 

@@ -17,6 +17,43 @@ When a production alert fires, Incident Commander:
 
 ---
 
+## See it run (one command, no API key)
+
+```bash
+make demo
+```
+
+Starts Postgres and the API, then drives the full production path end to end:
+**mock PagerDuty webhook → parallel investigation → HITL interrupt → approve →
+resume → resolved**, finishing with the persisted checkpoint history.
+
+```
+[2] Sending a mock PagerDuty alert
+    incident_id            PD-05de5d0b
+[3] Agents investigating in parallel (logs, metrics, changes, runbooks)
+    status                 awaiting_approval
+[4] Graph paused at the human_approval interrupt
+    action[0]              rollback — DESTRUCTIVE
+[5] Engineer approves — update_state + resume from checkpoint
+    resumed ->             remediating
+    resumed ->             resolved
+[7] Checkpoint history (durable, replayable)
+    checkpoints saved      7
+```
+
+It needs no secrets: the API runs with `LLM_PROVIDER=fake`, a deterministic
+offline model, so the demo is reproducible and works on a fresh clone. Use a real
+model with `LLM_PROVIDER=openai OPENAI_API_KEY=sk-... make demo`, and remap ports
+with `API_HOST_PORT=8010 POSTGRES_HOST_PORT=5442 make demo` if 8000/5432 are taken.
+
+The API in this demo runs on the **Postgres** checkpointer, so those 7 checkpoints
+are genuinely durable — the pause survives a restart.
+
+The script exits non-zero unless the incident pauses for approval *and* reaches
+`resolved`, so it also works as a smoke test. See [docs/PRODUCTION.md](docs/PRODUCTION.md).
+
+---
+
 ## LangGraph concepts demonstrated
 
 | Concept | Where |
@@ -72,6 +109,7 @@ incident-commander/
 ├── api/
 │   ├── app.py                 # FastAPI factory + lifespan
 │   ├── middleware/logging.py  # structured request logging
+│   ├── security.py            # tokens, roles, webhook signatures
 │   ├── routes/
 │   │   ├── health.py
 │   │   └── incidents.py       # CRUD + approve + SSE stream
@@ -95,13 +133,15 @@ incident-commander/
 
 ```bash
 # 1. Clone and install
-git clone https://github.com/shubhamsinha1010/LangGraph-project.git
-cd LangGraph-project
+git clone https://github.com/shubhamsinha1010/Incident-Commander.git
+cd Incident-Commander
 pip install -e ".[dev]"
 
 # 2. Configure
 cp .env.example .env
-# Set OPENAI_API_KEY in .env
+# Set OPENAI_API_KEY in .env, then make yourself a token
+# and put the API_USERS line it prints in .env:
+python -m api.security alice approver
 
 # 3. Run the API
 make dev
@@ -114,8 +154,11 @@ open http://localhost:8000/docs
 ### Trigger an incident (curl)
 
 ```bash
+API_TOKEN=<your-token>
+
 # Start an incident — returns SSE stream
 curl -N -X POST http://localhost:8000/api/v1/incidents \
+  -H "Authorization: Bearer $API_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{
     "title": "checkout-api: high error rate (18%)",
@@ -130,31 +173,71 @@ curl -N -X POST http://localhost:8000/api/v1/incidents \
 INCIDENT_ID=<paste-id-here>
 
 curl -X PATCH http://localhost:8000/api/v1/incidents/$INCIDENT_ID/approve \
+  -H "Authorization: Bearer $API_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"action_index": 0, "notes": "Looks good, proceed with rollback."}'
 ```
 
 ---
 
+## Who can do what
+
+- **The code decides what is risky.** Only `investigate_more` and `escalate` run without a
+  person. The model's own opinion is ignored, since text in a log line could influence it.
+- **Approving needs a named person.** Every incident route needs a token. A `viewer` can read
+  and start investigations. Only an `approver` can approve, edit or close, and the name is
+  saved with the incident.
+- **The executor gets only what was approved.** Rollback tools exist only for an approved
+  rollback, and only for that service. `ROLLBACK_ENABLED=false` switches them off.
+- **Webhooks are checked.** PagerDuty's signature, or a shared token for Datadog. A repeated
+  alert doesn't start a second investigation.
+- **Closed by default.** With no users or secrets set, every request is refused.
+
+---
+
 ## Run tests
 
 ```bash
-make test          # all tests
-make test-unit     # unit tests only (no LLM calls, instant)
-make test-integration  # integration tests
+make test              # all tests
+make test-unit         # unit tests only (no LLM calls, instant)
+make test-integration  # integration tests (real graph execution)
 ```
+
+The integration suite asserts the behaviour that only exists once LangGraph is
+driving the workflow:
+
+- **Fan-out concurrency** — probe nodes record peak simultaneous execution, so a
+  regression to sequential analysts fails the test. Asserting only that all four
+  findings fields were populated would pass either way.
+- **Reducer merges** — parallel writes to one key are combined and de-duplicated
+  rather than overwritten.
+- **Interrupt / resume** — the graph parks at `human_approval`, and resuming with
+  `ainvoke(None)` continues without re-running the investigation.
+- **Restart safety** — a rebuilt graph over the same checkpointer resumes a paused
+  incident to completion.
 
 ---
 
 ## Production deployment
 
 ```bash
-# With Postgres checkpointing
 make docker-up
 ```
 
-Set `CHECKPOINT_BACKEND=postgres` and `DATABASE_URL` in your environment.  
-The `AsyncPostgresSaver` is automatically used — conversations survive restarts.
+Set `CHECKPOINT_BACKEND=postgres` and `DATABASE_URL` (a libpq conninfo string,
+not a SQLAlchemy URL). The API lifespan then opens `AsyncPostgresSaver` plus
+`AsyncPostgresStore`, compiles the graph against them, and serves every request
+from that durable graph — so a paused approval survives restarts and any replica
+can resume any incident thread. Startup logs confirm it:
+
+```
+app.graph_backend  backend=postgres  durable=True
+```
+
+Enable tracing with `LANGCHAIN_TRACING_V2=true` and a `LANGCHAIN_API_KEY`; runs
+are tagged with the incident id so each incident is one grouped LangSmith timeline.
+
+Full configuration reference and operational checklist: [docs/PRODUCTION.md](docs/PRODUCTION.md).
 
 ---
 

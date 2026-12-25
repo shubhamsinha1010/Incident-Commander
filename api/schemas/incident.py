@@ -63,3 +63,4 @@ class IncidentStatusResponse(BaseModel):
     proposed_actions: list[dict[str, Any]]
     diagnosis: str
     confidence: float
+    approved_by: str = ""

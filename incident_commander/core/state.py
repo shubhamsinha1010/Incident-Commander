@@ -69,6 +69,7 @@ class IncidentState:
     # HITL approval
     approved_action: dict[str, Any] | None
     approval_notes: str
+    approved_by: str
 
     # Execution result
     execution_result: dict[str, Any] | None
@@ -104,6 +105,7 @@ class IncidentStateDict(TypedDict, total=False):
     proposed_actions: Annotated[list[dict[str, Any]], operator.add]
     approved_action: dict[str, Any] | None
     approval_notes: str
+    approved_by: str
     execution_result: dict[str, Any] | None
     routing_decision: str | None
     investigation_cycles: int
@@ -138,6 +140,7 @@ def initial_state(
         proposed_actions=[],
         approved_action=None,
         approval_notes="",
+        approved_by="",
         execution_result=None,
         routing_decision=None,
         investigation_cycles=0,

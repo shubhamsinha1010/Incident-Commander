@@ -38,6 +38,12 @@ def get_llm(
     chosen_model = model or settings.llm_model
     chosen_temp = temperature if temperature is not None else settings.llm_temperature
 
+    if settings.llm_provider == "fake":
+        from incident_commander.services.fake_llm import FakeChatModel
+
+        logger.debug("building_llm", provider="fake")
+        return FakeChatModel()  # type: ignore[return-value]
+
     logger.debug("building_llm", model=chosen_model, temperature=chosen_temp, streaming=streaming)
 
     try:

@@ -42,26 +42,23 @@ class IncidentMemoryEntry:
 
 
 def get_store() -> InMemoryStore:
-    """Return the store singleton.
+    """Return the process-local store singleton used by the sync helpers below.
 
-    Development: InMemoryStore (resets on restart — fine for local dev/tests).
-    Production: set MEMORY_BACKEND=postgres in .env to use AsyncPostgresStore.
-      Both expose the identical .put() / .search() interface — the rest of
-      the codebase never needs to change.
+    ``record_incident_resolution`` and ``recall_past_incidents`` are synchronous,
+    so they always run against an ``InMemoryStore``. The durable
+    ``AsyncPostgresStore`` is opened by the API lifespan and handed to the graph
+    (see ``incident_commander.services.checkpointer.get_async_store``), because
+    its put/search API is async-only.
+
+    Set ``MEMORY_BACKEND=postgres`` (or ``CHECKPOINT_BACKEND=postgres``) to enable
+    the durable store on the graph; this singleton stays in-process either way.
     """
     global _store
     if _store is None:
         settings = _get_settings()
-        if getattr(settings, "memory_backend", "memory") == "postgres" and settings.database_url:
-            try:
-                from langgraph.store.postgres import AsyncPostgresStore  # type: ignore[import]
-                _store = AsyncPostgresStore.from_conn_string(settings.database_url)  # type: ignore[assignment]
-                logger.info("memory_store.using_postgres")
-            except ImportError:
-                logger.warning("memory_store.postgres_unavailable — falling back to in-memory")
-                _store = InMemoryStore()
-        else:
-            _store = InMemoryStore()
+        if settings.effective_memory_backend == "postgres" and settings.database_url:
+            logger.info("memory_store.postgres_store_managed_by_lifespan")
+        _store = InMemoryStore()
     return _store
 
 
