@@ -6,7 +6,6 @@ Rules enforced here:
 - Enums are used for all categorical fields so type-checkers catch bad string literals.
 """
 
-import operator
 from typing import Annotated, Any
 
 from langchain_core.messages import BaseMessage
@@ -30,6 +29,12 @@ def _merge_findings(
     """Reducer that appends new unique findings from parallel branches."""
     seen = set(left)
     return left + [f for f in right if f not in seen]
+
+
+def _append_new(left: list[dict[str, Any]], right: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Append only new entries. The investigation subgraph hands back the whole list, not just
+    what it added. Timestamps keep two real entries apart."""
+    return left + [entry for entry in right if entry not in left]
 
 
 class IncidentState:
@@ -81,7 +86,7 @@ class IncidentState:
     needs_more_investigation: bool
 
     # Audit trail — every node records what it did
-    audit_trail: Annotated[list[dict[str, Any]], operator.add]
+    audit_trail: Annotated[list[dict[str, Any]], _append_new]
 
 
 # TypedDict version used at runtime — IncidentState above is for documentation/IDE hints
@@ -111,7 +116,7 @@ class IncidentStateDict(TypedDict, total=False):
     routing_decision: str | None
     investigation_cycles: int
     needs_more_investigation: bool
-    audit_trail: Annotated[list[dict[str, Any]], operator.add]
+    audit_trail: Annotated[list[dict[str, Any]], _append_new]
 
 
 def initial_state(

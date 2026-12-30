@@ -3,10 +3,8 @@
 The checkpointer stores per-thread (per-incident) state.
 The Store stores cross-thread knowledge — patterns seen across many incidents.
 
-What we store per service:
-  - Past diagnoses and what fixed them
-  - Recurring error patterns
-  - Typical time-to-resolve
+We store fixes that were confirmed: what was wrong, what fixed it and how long it took.
+Failed attempts stay out, or the planner would be told that they worked.
 
 This lets the planner say: "checkout-api had a similar connection pool issue
 3 days ago — rollback resolved it in 8 minutes" instead of starting blind.
@@ -14,10 +12,11 @@ This lets the planner say: "checkout-api had a similar connection pool issue
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
+from langgraph.store.base import BaseStore
 from langgraph.store.memory import InMemoryStore
 
 from incident_commander.core.logging import get_logger
@@ -41,69 +40,43 @@ class IncidentMemoryEntry:
     )
 
 
-def get_store() -> InMemoryStore:
-    """Return the process-local store singleton used by the sync helpers below.
+_store: BaseStore = InMemoryStore()
 
-    ``record_incident_resolution`` and ``recall_past_incidents`` are synchronous,
-    so they always run against an ``InMemoryStore``. The durable
-    ``AsyncPostgresStore`` is opened by the API lifespan and handed to the graph
-    (see ``incident_commander.services.checkpointer.get_async_store``), because
-    its put/search API is async-only.
 
-    Set ``MEMORY_BACKEND=postgres`` (or ``CHECKPOINT_BACKEND=postgres``) to enable
-    the durable store on the graph; this singleton stays in-process either way.
-    """
+def set_store(store: BaseStore) -> None:
+    """Use this store from now on. The API passes the Postgres one at start-up."""
     global _store
-    if _store is None:
-        settings = _get_settings()
-        if settings.effective_memory_backend == "postgres" and settings.database_url:
-            logger.info("memory_store.postgres_store_managed_by_lifespan")
-        _store = InMemoryStore()
-    return _store
-
-
-def _get_settings():  # type: ignore[return]
-    from incident_commander.core.config import get_settings
-    return get_settings()
-
-
-_store: InMemoryStore | None = None
-
-
-def record_incident_resolution(entry: IncidentMemoryEntry) -> None:
-    """Persist a resolved incident to the store for future reference."""
-    store = get_store()
-    store.put(
-        _NAMESPACE,
-        key=entry.incident_id,
-        value={
-            "service": entry.service,
-            "diagnosis": entry.diagnosis,
-            "action_taken": entry.action_taken,
-            "resolved": entry.resolved,
-            "resolution_minutes": entry.resolution_minutes,
-            "timestamp": entry.timestamp,
-        },
-    )
-    logger.info(
-        "memory_store.recorded",
-        incident_id=entry.incident_id,
-        service=entry.service,
-    )
-
-
-def recall_past_incidents(service: str, limit: int = 3) -> list[dict[str, Any]]:
-    """Retrieve past incidents for a service to inform the current investigation."""
-    store = get_store()
-    results = store.search(_NAMESPACE, query=service, limit=limit * 3)
-    past = [
-        r.value for r in results
-        if r.value.get("service") == service
-    ]
-    return past[:limit]
+    _store = store
 
 
 def reset_store() -> None:
-    """Reset the store — used in tests."""
-    global _store
-    _store = InMemoryStore()
+    """Go back to an empty in-memory store."""
+    set_store(InMemoryStore())
+
+
+async def record_incident_resolution(entry: IncidentMemoryEntry) -> bool:
+    """Save a fixed incident for future reference. True if it was saved.
+
+    Never raises: losing a memory must not undo a rollback that worked.
+    """
+    try:
+        await _store.aput(_NAMESPACE, key=entry.incident_id, value=asdict(entry))
+    except Exception as exc:
+        logger.error("memory_store.save_failed", incident_id=entry.incident_id, error=str(exc))
+        return False
+    logger.info("memory_store.recorded", incident_id=entry.incident_id, service=entry.service)
+    return True
+
+
+async def recall_past_incidents(service: str, limit: int = 3) -> list[dict[str, Any]]:
+    """The latest incidents on this service that were fixed, newest first."""
+    try:
+        found = await _store.asearch(
+            _NAMESPACE, filter={"service": service, "resolved": True}, limit=100
+        )
+    except Exception as exc:
+        logger.error("memory_store.recall_failed", service=service, error=str(exc))
+        return []
+    # ponytail: Postgres returns the newest 100, the in-memory store the oldest. Sort for both.
+    past = sorted((item.value for item in found), key=lambda p: p["timestamp"], reverse=True)
+    return past[:limit]

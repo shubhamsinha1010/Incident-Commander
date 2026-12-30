@@ -86,7 +86,10 @@ class LogBackend(ABC):
 
 
 class MetricsBackend(ABC):
-    """Interface for querying metrics stores (Datadog, Prometheus, etc.)."""
+    """Interface for querying metrics stores (Datadog, Prometheus, etc.).
+
+    Also decides whether a rollback worked, so ``anomalies`` must be empty for a healthy service.
+    """
 
     @abstractmethod
     def query_service(
@@ -114,7 +117,11 @@ class RunbookBackend(ABC):
 
 
 class RollbackBackend(ABC):
-    """Interface for executing rollback actions."""
+    """Interface for executing rollback actions.
+
+    ``task_id`` is the incident. A second call with the same one must change nothing and return
+    the first result, so a retry can never roll back twice.
+    """
 
     @abstractmethod
     def rollback_to_previous(self, service: str, task_id: str) -> RollbackResult:

@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import UTC, datetime, timedelta
 from typing import Any
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -55,12 +56,16 @@ async def saved(incident_id: str) -> dict[str, Any]:
 @pytest.fixture()
 def executor() -> Any:
     """Count how often the approved action would really run."""
-    with patch("api.routes.incidents._state_event_stream") as stream:
-        async def nothing(*_: Any, **__: Any) -> Any:
-            yield {"event": "done", "data": "{}"}
+    with patch("api.routes.incidents.start_run") as run:
+        run.side_effect = lambda _: finished()
+        yield run
 
-        stream.side_effect = nothing
-        yield stream
+
+def finished() -> asyncio.Queue[None]:
+    """The updates of a run that has already ended."""
+    updates: asyncio.Queue[None] = asyncio.Queue()
+    updates.put_nowait(None)
+    return updates
 
 
 class TestLogin:
@@ -72,7 +77,6 @@ class TestLogin:
             ("PATCH", "/INC-1/approve"),
             ("PATCH", "/INC-1/edit-plan"),
             ("GET", "/INC-1/history"),
-            ("GET", "/INC-1/stream/tokens"),
             ("GET", "/INC-1/trace"),
             ("DELETE", "/INC-1"),
         ],
@@ -163,20 +167,6 @@ class TestApproval:
         assert [approve.status_code, edit.status_code] == [409, 409]
         assert executor.call_count == 0
 
-    @pytest.mark.parametrize(
-        "status", [IncidentStatus.AWAITING_APPROVAL, IncidentStatus.REMEDIATING]
-    )
-    async def test_reading_the_token_stream_cannot_run_the_action(
-        self, client: AsyncClient, status: str
-    ) -> None:
-        """This stream resumes the graph, so it must stay away from the approval and executor."""
-        await seed(f"INC-TOKENS-{status}", status)
-        with patch.object(graph, "astream") as run:
-            resp = await client.get(
-                f"{API}/incidents/INC-TOKENS-{status}/stream/tokens", headers=VIEWER
-            )
-        assert (resp.status_code, run.call_count) == (409, 0)
-
 
 def pagerduty_event(incident_id: str, event_type: str = "incident.triggered") -> dict[str, Any]:
     return {
@@ -197,7 +187,7 @@ def pagerduty_event(incident_id: str, event_type: str = "incident.triggered") ->
 
 @pytest.fixture()
 def started() -> Any:
-    with patch("api.routes.webhooks._run_investigation", new_callable=AsyncMock) as run:
+    with patch("api.routes.webhooks.start_run") as run:
         yield run
 
 
@@ -254,6 +244,18 @@ class TestPagerDutyWebhook:
         state = await saved("PD-WAITING")
         assert state["status"] == IncidentStatus.AWAITING_APPROVAL
         assert state["proposed_actions"] == [ROLLBACK]
+
+    @pytest.mark.parametrize(("hours", "starts"), [(47, 1), (50, 0)])
+    async def test_an_old_copy_is_ignored_but_a_late_retry_is_not(
+        self, client: AsyncClient, started: Any, hours: int, starts: int
+    ) -> None:
+        """PagerDuty retries for up to 48 hours, and its signature never expires."""
+        event = pagerduty_event(f"OLD-{hours}")
+        event["event"]["occurred_at"] = (
+            (datetime.now(tz=UTC) - timedelta(hours=hours)).isoformat().replace("+00:00", "Z")
+        )
+        resp = await client.post(self.URL, **sign_pagerduty(event))
+        assert (resp.status_code, started.call_count) == (202, starts)
 
     async def test_other_events_do_not_start_an_investigation(
         self, client: AsyncClient, started: Any

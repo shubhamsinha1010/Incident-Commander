@@ -5,6 +5,7 @@ DRY: shared utilities live here, not duplicated per node.
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +20,14 @@ from tenacity import (
 from incident_commander.core.logging import get_logger
 
 logger = get_logger(__name__)
+
+# Where each analyst writes, and what to call it.
+FINDINGS = {
+    "log_findings": "Log Findings",
+    "metrics_findings": "Metrics Findings",
+    "change_findings": "Change Findings",
+    "runbook_findings": "Runbook Findings",
+}
 
 _PROMPTS_DIR = Path(__file__).parent.parent / "prompts"
 
@@ -37,7 +46,7 @@ def load_prompt(name: str) -> str:
     retry=retry_if_exception_type(Exception),
     reraise=True,
 )
-async def _invoke_llm_with_retry(llm: Any, messages: list[BaseMessage]) -> Any:
+async def invoke_llm_with_retry(llm: Any, messages: list[BaseMessage]) -> Any:
     """Invoke the LLM with per-call retry.
 
     Retries only the LLM call — NOT the entire tool loop.
@@ -67,7 +76,7 @@ async def run_tool_loop(
     """
     msgs = list(messages)
     for _ in range(max_rounds):
-        response = await _invoke_llm_with_retry(llm, msgs)
+        response = await invoke_llm_with_retry(llm, msgs)
         msgs.append(response)
 
         tool_calls = getattr(response, "tool_calls", None)
@@ -81,7 +90,8 @@ async def run_tool_loop(
                 output = f"Error: tool '{tc['name']}' not available."
             else:
                 try:
-                    output = tool_fn.invoke(tc["args"])
+                    # Tools block, so they run in a thread. The server stays responsive.
+                    output = await asyncio.to_thread(tool_fn.invoke, tc["args"])
                 except Exception as exc:
                     logger.warning("tool_call_failed", tool=tc["name"], error=str(exc))
                     output = f"Tool error ({tc['name']}): {exc}"
@@ -91,16 +101,12 @@ async def run_tool_loop(
 
 
 def format_findings_for_planner(state: dict[str, Any]) -> str:
-    """Format all investigation findings into a planner-readable summary."""
+    """Format all investigation findings into a planner-readable summary.
+
+    A source with nothing to show is named, so the planner knows what wasn't checked.
+    """
     sections = []
-    for key, label in [
-        ("log_findings", "Log Findings"),
-        ("metrics_findings", "Metrics Findings"),
-        ("change_findings", "Change Findings"),
-        ("runbook_findings", "Runbook Findings"),
-    ]:
-        items = state.get(key, [])
-        if items:
-            bullet = "\n".join(f"  - {f}" for f in items)
-            sections.append(f"### {label}\n{bullet}")
-    return "\n\n".join(sections) if sections else "No findings available yet."
+    for key, label in FINDINGS.items():
+        bullets = "\n".join(f"  - {f}" for f in state.get(key) or ["No data from this source."])
+        sections.append(f"### {label}\n{bullets}")
+    return "\n\n".join(sections)

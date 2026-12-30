@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -42,7 +42,7 @@ class TestPagerDutyWebhook:
                 }
             ]
         }
-        with patch("api.routes.webhooks._run_investigation", new_callable=AsyncMock):
+        with patch("api.routes.webhooks.start_run"):
             resp = await client.post("/api/v1/webhooks/pagerduty", **sign_pagerduty(payload))
         assert resp.status_code == 202
         data = resp.json()
@@ -69,7 +69,7 @@ class TestDatadogWebhook:
             "alert_metric": "trace.http.request.duration",
             "tags": "env:prod,team:payments",
         }
-        with patch("api.routes.webhooks._run_investigation", new_callable=AsyncMock):
+        with patch("api.routes.webhooks.start_run"):
             resp = await client.post(
                 "/api/v1/webhooks/datadog",
                 json=payload,

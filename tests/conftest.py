@@ -48,6 +48,7 @@ def test_credentials(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
         hashlib.sha256(b"vic-token").hexdigest(): {"name": "vic", "role": "viewer"},
     }
     monkeypatch.setenv("LLM_PROVIDER", "fake")  # never call a real model from a test
+    monkeypatch.setenv("RECOVERY_WAIT_SECONDS", "0")
     monkeypatch.setenv("API_USERS", json.dumps(users))
     monkeypatch.setenv("PAGERDUTY_WEBHOOK_SECRET", PAGERDUTY_SECRET)
     monkeypatch.setenv("DATADOG_WEBHOOK_TOKEN", DATADOG_TOKEN)
@@ -59,12 +60,13 @@ def test_credentials(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
 @pytest.fixture()
 def fake_backends() -> Backends:
     """Inject fake backends and reset after each test."""
+    rollback = FakeRollbackBackend()
     backends = Backends(
         logs=FakeLogBackend(),
-        metrics=FakeMetricsBackend(),
+        metrics=FakeMetricsBackend(rollback),
         changes=FakeChangeBackend(),
         runbooks=FakeRunbookBackend(),
-        rollback=FakeRollbackBackend(),
+        rollback=rollback,
     )
     override_backends(backends)
     yield backends

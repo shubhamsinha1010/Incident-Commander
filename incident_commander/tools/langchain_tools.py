@@ -113,6 +113,9 @@ def search_runbooks(alert_description: str, top_k: int = 3) -> str:
 #  Destructive tools (require HITL approval before the executor calls them)
 # --------------------------------------------------------------------------- #
 
+ROLLBACK_SUCCESS = "ROLLBACK SUCCESS"  # the executor looks for this
+
+
 @tool
 def rollback_to_previous_version(service: str, task_id: str) -> str:
     """Roll back a service to its immediately previous deployed version.
@@ -128,7 +131,7 @@ def rollback_to_previous_version(service: str, task_id: str) -> str:
     r = backends.rollback.rollback_to_previous(service, task_id)
     if r.success:
         return (
-            f"ROLLBACK SUCCESS: {r.message}\n"
+            f"{ROLLBACK_SUCCESS}: {r.message}\n"
             f"Verification: health={r.verification.get('health_check')}, "
             f"error_rate={r.verification.get('error_rate_after_pct')}%, "
             f"p99={r.verification.get('p99_latency_after_ms')}ms"
@@ -152,7 +155,7 @@ def rollback_to_version(service: str, version: str, task_id: str) -> str:
     r = backends.rollback.rollback_to_version(service, version, task_id)
     if r.success:
         return (
-            f"ROLLBACK SUCCESS: {r.message}\n"
+            f"{ROLLBACK_SUCCESS}: {r.message}\n"
             f"Verification: health={r.verification.get('health_check')}, "
             f"error_rate={r.verification.get('error_rate_after_pct')}%, "
             f"p99={r.verification.get('p99_latency_after_ms')}ms"

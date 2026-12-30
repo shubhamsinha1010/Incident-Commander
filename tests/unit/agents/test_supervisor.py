@@ -83,17 +83,12 @@ class TestRouteAfterSupervisor:
     def test_await_approval_routing(self) -> None:
         assert route_after_supervisor({"routing_decision": RoutingDecision.AWAIT_APPROVAL}) == "human_approval"
 
-    def test_execute_routing(self) -> None:
-        assert route_after_supervisor({"routing_decision": RoutingDecision.EXECUTE}) == "execute"
-
-    def test_resolve_routing(self) -> None:
-        assert route_after_supervisor({"routing_decision": RoutingDecision.RESOLVE}) == "resolve"
-
     def test_escalate_routing(self) -> None:
         assert route_after_supervisor({"routing_decision": RoutingDecision.ESCALATE}) == "escalate"
 
-    def test_unknown_falls_back_to_resolve(self) -> None:
-        assert route_after_supervisor({"routing_decision": None}) == "resolve"
+    @pytest.mark.parametrize("routing", [None, RoutingDecision.RESOLVE])
+    def test_only_the_executor_can_close_an_incident(self, routing: str | None) -> None:
+        assert route_after_supervisor({"routing_decision": routing}) == "escalate"
 
 
 class TestRouteAfterPlanner:
@@ -103,8 +98,9 @@ class TestRouteAfterPlanner:
     def test_routes_to_human_approval_for_destructive(self) -> None:
         assert route_after_planner({"routing_decision": RoutingDecision.AWAIT_APPROVAL}) == "human_approval"
 
-    def test_routes_to_executor_for_safe_action(self) -> None:
-        assert route_after_planner({"routing_decision": RoutingDecision.EXECUTE}) == "executor"
+    def test_nothing_reaches_the_executor_without_an_approval(self) -> None:
+        for routing in RoutingDecision:
+            assert route_after_planner({"routing_decision": routing}) != "executor"
 
 
 class TestRouteAfterExecutor:

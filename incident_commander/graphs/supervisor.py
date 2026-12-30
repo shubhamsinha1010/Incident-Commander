@@ -72,8 +72,6 @@ def build_graph(checkpointer: object | None = None, store: object | None = None)
         {
             "investigate": "investigate",
             "human_approval": "human_approval",
-            "execute": "executor",
-            "resolve": "resolve",
             "escalate": "escalate",
         },
     )
@@ -88,11 +86,12 @@ def build_graph(checkpointer: object | None = None, store: object | None = None)
         {
             "supervisor": "supervisor",
             "human_approval": "human_approval",
-            "executor": "executor",
+            "escalate": "escalate",
         },
     )
 
     # After human approves, execute
+    # The only way into the executor. Nothing runs without going through an approval.
     builder.add_edge("human_approval", "executor")
 
     # After execution, resolve or escalate

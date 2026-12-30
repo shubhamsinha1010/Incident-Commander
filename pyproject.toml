@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "incident-commander"
 version = "0.1.0"
-description = "Production-grade SRE multi-agent copilot built on LangGraph"
+description = "SRE multi-agent copilot built on LangGraph, with simulated backends"
 requires-python = ">=3.11"
 dependencies = [
     "langgraph>=0.2.0",

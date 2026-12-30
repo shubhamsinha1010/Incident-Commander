@@ -21,11 +21,10 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from langchain_core.messages import AIMessage, BaseMessage
+from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 
 from incident_commander.core.output_models import (
     ChangeAnalystOutput,
-    ExecutorOutput,
     LogAnalystOutput,
     MetricsAnalystOutput,
     PlannerOutput,
@@ -33,7 +32,7 @@ from incident_commander.core.output_models import (
     RunbookRetrieverOutput,
 )
 
-_SERVICE_RE = re.compile(r"\*\*Service:\*\*\s*(?P<service>[\w\-.]+)")
+_SERVICE_RE = re.compile(r"(?:\*\*Service:\*\*\s*|for (?:service )?')(?P<service>[\w\-.]+)")
 _DEFAULT_SERVICE = "unknown-service"
 
 
@@ -118,15 +117,6 @@ def _build_output(schema: type, messages: list[BaseMessage] | Any) -> Any:
             needs_more_investigation=False,
         )
 
-    if schema is ExecutorOutput:
-        return ExecutorOutput(
-            action_taken=f"Rolled back {service} to the previous version",
-            tool_called="rollback_to_previous_version",
-            success=True,
-            result_summary="Rollback completed; error rate returned to baseline.",
-            next_step="resolve",
-        )
-
     raise TypeError(f"FakeChatModel has no canned response for schema {schema!r}")
 
 
@@ -146,15 +136,19 @@ class _FakeStructuredRunnable:
 class _FakeToolBoundRunnable:
     """Stands in for ``llm.bind_tools(tools)``.
 
-    The demo path skips real tool calls: returning an AIMessage with no
-    ``tool_calls`` ends ``run_tool_loop`` after a single round, and the
-    structured synthesis pass supplies the findings.
+    Analysts skip their tools: with no ``tool_calls`` the loop ends after one round, and the
+    structured pass supplies the findings. The executor does call its rollback tool, because
+    an incident only closes on a rollback that ran. The code fills in the approved values.
     """
 
-    async def ainvoke(self, messages: Any, **_: Any) -> AIMessage:
-        return AIMessage(content="Investigation complete; synthesising findings.")
+    def __init__(self, tools: Any) -> None:
+        self._rollback = next((t.name for t in tools if t.name.startswith("rollback")), None)
 
-    def invoke(self, messages: Any, **_: Any) -> AIMessage:
+    async def ainvoke(self, messages: Any, **_: Any) -> AIMessage:
+        if self._rollback and not any(isinstance(m, ToolMessage) for m in messages):
+            return AIMessage(
+                content="", tool_calls=[{"name": self._rollback, "args": {}, "id": "fake-1"}]
+            )
         return AIMessage(content="Investigation complete; synthesising findings.")
 
 
@@ -162,7 +156,7 @@ class FakeChatModel:
     """Offline stand-in for ChatOpenAI covering the agent-facing API."""
 
     def bind_tools(self, tools: Any, **_: Any) -> _FakeToolBoundRunnable:
-        return _FakeToolBoundRunnable()
+        return _FakeToolBoundRunnable(tools)
 
     def with_structured_output(self, schema: type, **_: Any) -> _FakeStructuredRunnable:
         return _FakeStructuredRunnable(schema)
