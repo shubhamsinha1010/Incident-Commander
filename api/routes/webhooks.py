@@ -13,10 +13,10 @@ from __future__ import annotations
 
 import uuid
 
-from fastapi import APIRouter, BackgroundTasks, Depends, status
+from fastapi import APIRouter, Depends, status
 from fastapi.responses import JSONResponse
 
-from api.routes.incidents import _config, _graph, incident_lock
+from api.routes.incidents import _config, _graph, incident_lock, start_run
 from api.schemas.webhook import DatadogWebhookPayload, PagerDutyWebhookPayload
 from api.security import datadog_token, pagerduty_signature
 from incident_commander.core.logging import get_logger
@@ -26,9 +26,7 @@ router = APIRouter(prefix="/webhooks", tags=["webhooks"])
 logger = get_logger(__name__)
 
 
-async def _start_once(
-    state: IncidentStateDict, incident_id: str, background_tasks: BackgroundTasks
-) -> bool:
+async def _start_once(state: IncidentStateDict, incident_id: str) -> bool:
     """Save the incident and investigate it, unless we already have it.
 
     Vendors resend alerts, and a copied request still has a valid signature. Saving before we
@@ -39,23 +37,8 @@ async def _start_once(
             logger.info("webhook.duplicate_ignored", incident_id=incident_id)
             return False
         await _graph().aupdate_state(_config(incident_id), state, as_node="__start__")
-    background_tasks.add_task(_run_investigation, incident_id)
+    start_run(incident_id)  # alerting systems don't watch: people poll GET /incidents/{id}
     return True
-
-
-async def _run_investigation(incident_id: str) -> None:
-    """Run the graph in the background — fire-and-forget from the webhook handler.
-
-    Alerting systems do not consume SSE, so this path uses ``ainvoke`` and lets
-    the engineer poll ``GET /incidents/{id}`` for the approval decision. The run
-    stops at the HITL interrupt exactly as it does for interactive requests.
-    """
-    config = _config(incident_id)
-    try:
-        await _graph().ainvoke(None, config=config)  # None: continue from the saved state
-        logger.info("webhook.investigation_complete", incident_id=incident_id)
-    except Exception as exc:
-        logger.error("webhook.investigation_failed", incident_id=incident_id, error=str(exc))
 
 
 @router.post(
@@ -63,10 +46,7 @@ async def _run_investigation(incident_id: str) -> None:
     status_code=status.HTTP_202_ACCEPTED,
     dependencies=[Depends(pagerduty_signature)],
 )
-async def pagerduty_webhook(
-    payload: PagerDutyWebhookPayload,
-    background_tasks: BackgroundTasks,
-) -> JSONResponse:
+async def pagerduty_webhook(payload: PagerDutyWebhookPayload) -> JSONResponse:
     """Accept a PagerDuty v3 webhook and start an incident for each alert.
 
     PagerDuty config:
@@ -86,7 +66,7 @@ async def pagerduty_webhook(
             affected_service=inc.service_name,
             alert_source="pagerduty",
         )
-        if not await _start_once(state, incident_id, background_tasks):
+        if not await _start_once(state, incident_id):
             continue
         incidents_created.append(incident_id)
         logger.info(
@@ -106,10 +86,7 @@ async def pagerduty_webhook(
     status_code=status.HTTP_202_ACCEPTED,
     dependencies=[Depends(datadog_token)],
 )
-async def datadog_webhook(
-    payload: DatadogWebhookPayload,
-    background_tasks: BackgroundTasks,
-) -> JSONResponse:
+async def datadog_webhook(payload: DatadogWebhookPayload) -> JSONResponse:
     """Accept a Datadog webhook alert and start an incident investigation.
 
     Datadog config:
@@ -127,7 +104,7 @@ async def datadog_webhook(
         affected_service=payload.service or payload.host or "unknown-service",
         alert_source="datadog",
     )
-    if await _start_once(state, incident_id, background_tasks):
+    if await _start_once(state, incident_id):
         logger.info(
             "webhook.datadog.incident_created", incident_id=incident_id, title=payload.title
         )

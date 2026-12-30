@@ -1,7 +1,10 @@
 # Incident Commander
 
-> A production-grade SRE multi-agent copilot built on **LangGraph 1.0**.  
-> Investigates alerts in parallel and asks before risky fixes.
+> An SRE multi-agent copilot built on **LangGraph 1.0**.  
+> Investigates alerts in parallel, asks before risky fixes, and checks that they worked.
+>
+> The logs, metrics, changes, runbooks and rollbacks are **simulated**. Connect real ones behind
+> the interfaces in `tools/base.py` before using it on a live service.
 
 ---
 
@@ -11,9 +14,10 @@ When a production alert fires, Incident Commander:
 
 1. **Investigates in parallel** — four specialist agents (log, metrics, change, runbook) run concurrently as LangGraph subgraph fan-out.
 2. **Plans** — a Planner agent synthesises findings into a diagnosis, confidence score, and ranked action list.
-3. **Pauses for humans** — if the top action is destructive (rollback, restart), the graph interrupts and waits indefinitely at the `human_approval` node.
+3. **Pauses for humans** — if any action is destructive (rollback, restart), the graph interrupts and waits indefinitely at the `human_approval` node.
 4. **Resumes** — after the engineer approves via `PATCH /api/v1/incidents/{id}/approve`, the graph reads its checkpoint and continues from exactly where it stopped.
-5. **Executes and resolves** — the Executor calls the rollback tool, verifies recovery, and marks the incident resolved.
+5. **Executes and checks** — the Executor calls the rollback tool, then reads the metrics until the service is healthy. Only then is the incident `resolved`.
+6. **Hands over when stuck** — no clear answer, a failed fix, or a run that crashes or takes too long all end as `escalated`, with the reason, and a message to `ESCALATION_WEBHOOK_URL` if you set one.
 
 ---
 
@@ -68,7 +72,7 @@ The script exits non-zero unless the incident pauses for approval *and* reaches
 | `thread_id` scoped checkpointing | Every `graph.invoke` call |
 | Tool binding + tool-use loop | Every analyst node |
 | SSE streaming | `api/routes/incidents.py` |
-| Audit trail via `operator.add` reducer | `core/state.py` |
+| Audit trail via an append-only-new reducer | `core/state.py` |
 | Supervisor + worker multi-agent pattern | `graphs/supervisor.py` |
 
 ---
@@ -104,6 +108,8 @@ incident-commander/
 │   ├── services/
 │   │   ├── backends.py        # service locator — swap real for fake here
 │   │   ├── checkpointer.py    # MemorySaver / AsyncPostgresSaver factory
+│   │   ├── memory_store.py    # confirmed fixes, remembered across incidents
+│   │   ├── notify.py          # tells a person when one is needed
 │   │   └── llm_factory.py     # provider-agnostic LLM construction
 │   └── prompts/               # markdown system prompts per agent
 ├── api/
@@ -112,7 +118,8 @@ incident-commander/
 │   ├── security.py            # tokens, roles, webhook signatures
 │   ├── routes/
 │   │   ├── health.py
-│   │   └── incidents.py       # CRUD + approve + SSE stream
+│   │   ├── incidents.py       # CRUD + approve + background runs + SSE stream
+│   │   └── webhooks.py        # PagerDuty and Datadog alerts
 │   └── schemas/incident.py    # Pydantic request/response models
 ├── tests/
 │   ├── fixtures/              # shared pytest fixtures
@@ -182,15 +189,19 @@ curl -X PATCH http://localhost:8000/api/v1/incidents/$INCIDENT_ID/approve \
 
 ## Who can do what
 
-- **The code decides what is risky.** Only `investigate_more` and `escalate` run without a
-  person. The model's own opinion is ignored, since text in a log line could influence it.
+- **The code decides what is risky.** Only `investigate_more` and `escalate` need no
+  approval. The model's own opinion is ignored, since text in a log line could influence it.
 - **Approving needs a named person.** Every incident route needs a token. A `viewer` can read
   and start investigations. Only an `approver` can approve, edit or close, and the name is
   saved with the incident.
 - **The executor gets only what was approved.** Rollback tools exist only for an approved
-  rollback, and only for that service. `ROLLBACK_ENABLED=false` switches them off.
+  rollback, only for that service, and run once. `ROLLBACK_ENABLED=false` switches them off.
+- **The model can't declare success.** The result comes from the rollback tool and the metrics.
+- **Approvers see the evidence.** `GET /incidents/{id}` and the live stream include the findings,
+  the audit trail and the result. Send back the `plan_id` you were shown, and an approval is
+  refused if the plan has changed since.
 - **Webhooks are checked.** PagerDuty's signature, or a shared token for Datadog. A repeated
-  alert doesn't start a second investigation.
+  alert doesn't start a second investigation, and a copied PagerDuty event expires.
 - **Closed by default.** With no users or secrets set, every request is refused.
 
 ---
@@ -206,9 +217,11 @@ make test-integration  # integration tests (real graph execution)
 The integration suite asserts the behaviour that only exists once LangGraph is
 driving the workflow:
 
-- **Fan-out concurrency** — probe nodes record peak simultaneous execution, so a
-  regression to sequential analysts fails the test. Asserting only that all four
-  findings fields were populated would pass either way.
+- **Fan-out concurrency** — the real subgraph is built around probes that record how many
+  run at once, so a regression to sequential analysts fails the test. Asserting only that
+  all four findings fields were populated would pass either way.
+- **Runs outlive their viewers** — closing the stream doesn't stop the work, and a run that
+  fails or hangs is handed to a person.
 - **Reducer merges** — parallel writes to one key are combined and de-duplicated
   rather than overwritten.
 - **Interrupt / resume** — the graph parks at `human_approval`, and resuming with
@@ -228,7 +241,8 @@ Set `CHECKPOINT_BACKEND=postgres` and `DATABASE_URL` (a libpq conninfo string,
 not a SQLAlchemy URL). The API lifespan then opens `AsyncPostgresSaver` plus
 `AsyncPostgresStore`, compiles the graph against them, and serves every request
 from that durable graph — so a paused approval survives restarts and any replica
-can resume any incident thread. Startup logs confirm it:
+can resume any incident thread. If a server dies mid-run, another hands the incident to
+a person after about 17 minutes. It isn't resumed, because a rollback may already have run. Startup logs confirm it:
 
 ```
 app.graph_backend  backend=postgres  durable=True
@@ -247,7 +261,7 @@ Full configuration reference and operational checklist: [docs/PRODUCTION.md](doc
 - **DRY** — prompt loading, JSON parsing, and tool-use loops are in `agents/base.py`, not repeated per agent.
 - **Dependency Inversion** — all five backends (`logs`, `metrics`, `changes`, `runbooks`, `rollback`) are injected via `services/backends.py`. Swap to real Datadog/K8s without touching agent code.
 - **Open/Closed** — add a new specialist agent by adding a node + prompt; no existing code changes.
-- **Idempotency** — every destructive tool call accepts a `task_id` so replays are safe.
+- **Idempotency** — every rollback carries the incident id as `task_id`, and an approved rollback is tried once. A real adapter must return the first result for a repeated `task_id`; the simulated one does.
 
 ---
 
@@ -258,7 +272,7 @@ Full configuration reference and operational checklist: [docs/PRODUCTION.md](doc
 | Logs | Implement `LogBackend` ABC, point at Datadog/CloudWatch |
 | Metrics | Implement `MetricsBackend` ABC, point at Prometheus/Datadog |
 | Changes | Implement `ChangeBackend` ABC, point at GitHub Deployments/ArgoCD |
-| Rollback | Implement `RollbackBackend` ABC, call `kubectl rollout undo` |
+| Rollback | Implement `RollbackBackend` ABC, call `kubectl rollout undo`, and honour `task_id` |
 | Runbooks | Implement `RunbookBackend` ABC, search Confluence/Notion |
 
 Change only `services/backends.py` — every agent automatically uses the new implementation.

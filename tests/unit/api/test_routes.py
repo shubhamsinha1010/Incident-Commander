@@ -300,6 +300,7 @@ class TestCloseIncident:
             severity=IncidentSeverity.LOW,
             affected_service="api",
         )
+        state["status"] = IncidentStatus.ESCALATED
         graph.update_state({"configurable": {"thread_id": incident_id}}, state)
 
         resp = await client.delete(f"/api/v1/incidents/{incident_id}")

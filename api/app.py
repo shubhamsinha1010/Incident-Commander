@@ -4,6 +4,7 @@ Uses the factory pattern (create_app) so tests can create isolated app
 instances without starting a real server.
 """
 
+import asyncio
 from collections.abc import AsyncGenerator
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
@@ -22,9 +23,19 @@ from incident_commander.services.checkpointer import (
     get_async_checkpointer,
     get_async_store,
 )
+from incident_commander.services.memory_store import reset_store, set_store
 from incident_commander.services.tracing import configure_tracing
 
 logger = get_logger(__name__)
+
+
+async def _escalate_stalled_forever() -> None:
+    while True:
+        try:
+            await incidents.escalate_stalled()
+        except Exception:
+            logger.exception("app.sweep_failed")  # try again next minute
+        await asyncio.sleep(60)
 
 
 @asynccontextmanager
@@ -34,12 +45,16 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     configure_tracing()
 
     async with AsyncExitStack() as stack:
+        store = await stack.enter_async_context(get_async_store())
+        set_store(store)
+        stack.callback(reset_store)
         if settings.postgres_enabled:
             # Compile a second graph against durable storage so paused approvals
             # survive restarts and any replica can resume any incident thread.
             checkpointer = await stack.enter_async_context(get_async_checkpointer())
-            store = await stack.enter_async_context(get_async_store())
             set_runtime_graph(build_graph(checkpointer=checkpointer, store=store))
+            sweep = asyncio.create_task(_escalate_stalled_forever())
+            stack.callback(sweep.cancel)
             logger.info("app.graph_backend", backend="postgres", durable=True)
         else:
             logger.info("app.graph_backend", backend="memory", durable=False)
@@ -65,7 +80,7 @@ def create_app() -> FastAPI:
     app = FastAPI(
         title="Incident Commander",
         description=(
-            "Production-grade SRE multi-agent copilot built on LangGraph. "
+            "SRE multi-agent copilot built on LangGraph, with simulated backends. "
             "Investigates alerts, diagnoses root cause, and executes approved remediations."
         ),
         version="0.1.0",

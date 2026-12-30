@@ -6,11 +6,11 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from langchain_core.messages import AIMessage
 
 from incident_commander.core.constants import IncidentSeverity, IncidentStatus
 from incident_commander.core.output_models import (
     ChangeAnalystOutput,
-    ExecutorOutput,
     LogAnalystOutput,
     MetricsAnalystOutput,
     PlannerOutput,
@@ -76,19 +76,13 @@ def _planner_mock(destructive: bool = True) -> MagicMock:
     return m
 
 
-def _executor_mock(success: bool = True) -> MagicMock:
-    output = ExecutorOutput(
-        action_taken="Rolled back payments-svc",
-        tool_called="rollback_to_previous_version",
-        success=success,
-        result_summary="Rollback succeeded." if success else "Rollback failed.",
-        next_step="resolve" if success else "escalate",
-    )
+def _executor_mock() -> MagicMock:
+    """A model that calls the rollback tool once, then stops."""
+    call = {"name": "rollback_to_previous_version", "args": {}, "id": "call-1"}
     m = MagicMock()
-    bound = MagicMock()
-    m.bind_tools.return_value = bound
-    bound.ainvoke = AsyncMock(return_value=MagicMock(tool_calls=None, content="done"))
-    m.with_structured_output.return_value.ainvoke = AsyncMock(return_value=output)
+    m.bind_tools.return_value.ainvoke = AsyncMock(
+        side_effect=[AIMessage(content="", tool_calls=[call]), AIMessage(content="done")]
+    )
     return m
 
 
@@ -142,13 +136,14 @@ class TestGraphRouting:
         mock_logs_fn: MagicMock,
         incident_state: dict,
         checkpointer: Any,
+        fake_backends: Any,
     ) -> None:
         mock_logs_fn.return_value = _analyst_mock(LogAnalystOutput, ["error rate 22%"])
         mock_metrics_fn.return_value = _analyst_mock(MetricsAnalystOutput, ["p99 3000ms"])
         mock_change_fn.return_value = _analyst_mock(ChangeAnalystOutput, ["deploy 15m ago"])
         mock_runbook_fn.return_value = _analyst_mock(RunbookRetrieverOutput, ["rollback"])
         mock_planner_fn.return_value = _planner_mock(destructive=True)
-        mock_executor_fn.return_value = _executor_mock(success=True)
+        mock_executor_fn.return_value = _executor_mock()
 
         g = build_graph(checkpointer=checkpointer)
         config = {"configurable": {"thread_id": "INC-HITL-RESUME"}}
@@ -195,7 +190,7 @@ class TestGraphRouting:
         mock_change_fn.return_value = _analyst_mock(ChangeAnalystOutput, ["finding"])
         mock_runbook_fn.return_value = _analyst_mock(RunbookRetrieverOutput, ["finding"])
         mock_planner_fn.return_value = _planner_mock(destructive=False)
-        mock_executor_fn.return_value = _executor_mock(success=True)
+        mock_executor_fn.return_value = _executor_mock()
 
         g = build_graph(checkpointer=checkpointer)
         config = {"configurable": {"thread_id": "INC-AUDIT-V2"}}
@@ -232,7 +227,7 @@ class TestGraphRouting:
         mock_change_fn.return_value = _analyst_mock(ChangeAnalystOutput, ["change finding"])
         mock_runbook_fn.return_value = _analyst_mock(RunbookRetrieverOutput, ["runbook finding"])
         mock_planner_fn.return_value = _planner_mock(destructive=False)
-        mock_executor_fn.return_value = _executor_mock(success=True)
+        mock_executor_fn.return_value = _executor_mock()
 
         g = build_graph(checkpointer=checkpointer)
         config = {"configurable": {"thread_id": "INC-PARALLEL-V2"}}
@@ -248,35 +243,20 @@ class TestGraphRouting:
         assert result["change_findings"] == ["change finding"]
         assert result["runbook_findings"] == ["runbook finding"]
 
-    @patch("incident_commander.agents.executor.get_llm")
-    @patch("incident_commander.agents.log_analyst.get_llm")
-    @patch("incident_commander.agents.metrics_analyst.get_llm")
-    @patch("incident_commander.agents.change_analyst.get_llm")
-    @patch("incident_commander.agents.runbook_retriever.get_llm")
     @patch("incident_commander.agents.planner.get_llm")
-    async def test_failed_execution_escalates(
-        self,
-        mock_planner_fn: MagicMock,
-        mock_runbook_fn: MagicMock,
-        mock_change_fn: MagicMock,
-        mock_metrics_fn: MagicMock,
-        mock_logs_fn: MagicMock,
-        mock_executor_fn: MagicMock,
-        checkpointer: Any,
+    async def test_more_investigation_means_more_rounds_then_a_person(
+        self, mock_planner_fn: MagicMock, incident_state: dict, checkpointer: Any
     ) -> None:
-        mock_logs_fn.return_value = _analyst_mock(LogAnalystOutput, ["finding"])
-        mock_metrics_fn.return_value = _analyst_mock(MetricsAnalystOutput, ["finding"])
-        mock_change_fn.return_value = _analyst_mock(ChangeAnalystOutput, ["finding"])
-        mock_runbook_fn.return_value = _analyst_mock(RunbookRetrieverOutput, ["finding"])
+        """This plan used to close the incident after one round, with nothing fixed."""
         mock_planner_fn.return_value = _planner_mock(destructive=False)
-        mock_executor_fn.return_value = _executor_mock(success=False)
-
-        g = build_graph(checkpointer=checkpointer)
-        config = {"configurable": {"thread_id": "INC-FAIL-ESCALATE"}}
-        state = initial_state(
-            incident_id="INC-FAIL-ESCALATE", title="Failure test",
-            description="Testing failure escalation", severity=IncidentSeverity.HIGH,
-            affected_service="api",
+        result = await build_graph(checkpointer=checkpointer).ainvoke(
+            incident_state, config={"configurable": {"thread_id": "INC-ROUNDS"}}
         )
-        result = await g.ainvoke(state, config=config)
-        assert result["execution_result"]["success"] is False
+        assert result["status"] == IncidentStatus.ESCALATED
+        assert result["investigation_cycles"] == 5
+        assert result["execution_result"] is None
+
+        trail = result["audit_trail"]
+        assert "5 rounds" in trail[-1]["reason"]
+        # per round: supervisor, four analysts, planner. Then "too many rounds" and "escalated".
+        assert len(trail) == 5 * 6 + 2

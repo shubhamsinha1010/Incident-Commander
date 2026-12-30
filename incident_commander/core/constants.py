@@ -16,6 +16,7 @@ class IncidentStatus(StrEnum):
     AWAITING_APPROVAL = "awaiting_approval"
     REMEDIATING = "remediating"
     RESOLVED = "resolved"
+    ESCALATED = "escalated"  # a person has to take over
     CLOSED = "closed"
 
 
@@ -33,13 +34,12 @@ class RoutingDecision(StrEnum):
     INVESTIGATE = "investigate"
     PLAN = "plan"
     AWAIT_APPROVAL = "await_approval"
-    EXECUTE = "execute"
     RESOLVE = "resolve"
     ESCALATE = "escalate"
 
 
-# The only actions that may run without a person. Decided here, never by the model:
-# a new action type counts as risky until someone adds it to this list.
+# The only actions that need no approval, because they change nothing. Decided here, never by
+# the model: a new action type counts as risky until someone adds it to this list.
 SAFE_ACTIONS = frozenset({"investigate_more", "escalate"})
 
 # Graph node names — kept in constants to avoid magic strings across edge definitions
@@ -57,8 +57,7 @@ NODE_RESOLVER = "resolver"
 START = "__start__"
 END = "__end__"
 
-# Confidence thresholds for routing
-CONFIDENCE_THRESHOLD_PLAN = 0.7
-CONFIDENCE_THRESHOLD_ESCALATE = 0.3
+# A plan less sure than this gets another round of investigation. planner.md says the same.
+MIN_CONFIDENCE = 0.5
 
 MAX_INVESTIGATION_CYCLES_DEFAULT = 5

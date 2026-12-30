@@ -15,6 +15,8 @@ diagnosis and a prioritised action plan.
    - `action_type`: one of `rollback | restart | scale | config_change | investigate_more | escalate`
    - `description`: what to do
    - `service`: the target service
+   - `version`: only for a rollback to one specific version. Leave it out for the previous one.
+     A version that is only in the description is ignored.
    - `priority`: 1 (highest) to 5 (lowest)
 
 ## Output format
@@ -27,6 +29,7 @@ diagnosis and a prioritised action plan.
       "action_type": "rollback",
       "description": "Roll back checkout-api to v2.3.0",
       "service": "checkout-api",
+      "version": "v2.3.0",
       "priority": 1
     }
   ],

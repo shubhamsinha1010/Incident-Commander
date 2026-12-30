@@ -38,12 +38,13 @@ def get_backends() -> Backends:
     """Return the singleton Backends instance, initialising with fake adapters if needed."""
     global _backends
     if _backends is None:
+        rollback = FakeRollbackBackend()
         _backends = Backends(
             logs=FakeLogBackend(),
-            metrics=FakeMetricsBackend(),
+            metrics=FakeMetricsBackend(rollback),
             changes=FakeChangeBackend(),
             runbooks=FakeRunbookBackend(),
-            rollback=FakeRollbackBackend(),
+            rollback=rollback,
         )
     return _backends
 

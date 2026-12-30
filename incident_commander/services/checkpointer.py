@@ -13,6 +13,7 @@ from contextlib import asynccontextmanager
 from typing import AsyncGenerator
 
 from langgraph.checkpoint.memory import MemorySaver
+from langgraph.store.base import BaseStore
 from langgraph.store.memory import InMemoryStore
 
 from incident_commander.core.config import get_settings
@@ -71,7 +72,7 @@ async def get_async_checkpointer() -> AsyncGenerator[object, None]:
 
 
 @asynccontextmanager
-async def get_async_store() -> AsyncGenerator[object, None]:
+async def get_async_store() -> AsyncGenerator[BaseStore, None]:
     """Async context manager yielding a production-ready Store.
 
     Yields InMemoryStore in dev.
@@ -80,7 +81,7 @@ async def get_async_store() -> AsyncGenerator[object, None]:
     """
     settings = get_settings()
 
-    if settings.checkpoint_backend == "memory" or not settings.database_url:
+    if not settings.postgres_memory_enabled:
         logger.info("store.using_memory")
         yield InMemoryStore()
         return

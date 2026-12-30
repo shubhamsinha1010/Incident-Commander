@@ -36,7 +36,6 @@ async def supervisor_node(state: dict[str, Any]) -> dict[str, Any]:
         logger.warning("supervisor.max_cycles_exceeded", incident=state.get("incident_id"))
         return {
             "routing_decision": RoutingDecision.ESCALATE,
-            "status": IncidentStatus.INVESTIGATING,
             "audit_trail": [
                 {
                     "agent": AgentRole.SUPERVISOR,
@@ -98,13 +97,7 @@ def route_after_supervisor(state: dict[str, Any]) -> str:
         return "investigate"
     if routing == RoutingDecision.AWAIT_APPROVAL:
         return "human_approval"
-    if routing == RoutingDecision.EXECUTE:
-        return "execute"
-    if routing == RoutingDecision.RESOLVE:
-        return "resolve"
-    if routing == RoutingDecision.ESCALATE:
-        return "escalate"
-    return "resolve"
+    return "escalate"  # only a confirmed fix may close an incident, and that's the executor's job
 
 
 def route_after_planner(state: dict[str, Any]) -> str:
@@ -113,9 +106,7 @@ def route_after_planner(state: dict[str, Any]) -> str:
         return "supervisor"
     if routing == RoutingDecision.AWAIT_APPROVAL:
         return "human_approval"
-    if routing == RoutingDecision.EXECUTE:
-        return "executor"
-    return "supervisor"
+    return "escalate"
 
 
 def route_after_executor(state: dict[str, Any]) -> str:

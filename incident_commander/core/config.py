@@ -70,6 +70,17 @@ class Settings(BaseSettings):
     max_investigation_cycles: int = Field(default=5, ge=1, le=20)
     rollback_enabled: bool = Field(default=True)
 
+    # After a rollback: how healthy is healthy, and how long to wait for it.
+    recovery_max_error_rate_pct: float = Field(default=1.0, ge=0)
+    recovery_checks: int = Field(default=5, ge=1)
+    recovery_wait_seconds: float = Field(default=30, ge=0)
+
+    # A run that takes longer is stopped and handed to a person.
+    run_timeout_seconds: float = Field(default=900, gt=0)
+    escalation_webhook_url: str = Field(
+        default="", repr=False, description="Told when a person has to take over, e.g. Slack"
+    )
+
     @field_validator("api_users", mode="before")
     @classmethod
     def parse_api_users(cls, v: Any) -> Any:
@@ -97,6 +108,10 @@ class Settings(BaseSettings):
     def postgres_enabled(self) -> bool:
         """True when durable Postgres persistence is both requested and configured."""
         return self.checkpoint_backend == "postgres" and bool(self.database_url)
+
+    @property
+    def postgres_memory_enabled(self) -> bool:
+        return self.effective_memory_backend == "postgres" and bool(self.database_url)
 
 
 @lru_cache(maxsize=1)
