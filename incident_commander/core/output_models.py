@@ -61,6 +61,9 @@ class ProposedAction(BaseModel):
     ]
     description: str
     service: str
+    version: str | None = Field(
+        default=None, min_length=1, description="Rollback only: this version, not the previous one"
+    )
     is_destructive: bool = True
     priority: int = Field(ge=1, le=5)
 

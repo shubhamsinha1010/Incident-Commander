@@ -4,7 +4,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
-from incident_commander.core.constants import IncidentSeverity, IncidentStatus
+from incident_commander.core.constants import IncidentSeverity
 
 
 class CreateIncidentRequest(BaseModel):
@@ -34,6 +34,10 @@ class ApproveActionRequest(BaseModel):
         description="Index of the proposed_actions list to approve",
     )
     notes: str = Field(default="", description="Optional approval notes from the engineer")
+    plan_id: str = Field(
+        default="",
+        description="The plan_id you were shown. If the plan has changed since, you get a 409.",
+    )
 
     model_config = {
         "json_schema_extra": {
@@ -42,25 +46,22 @@ class ApproveActionRequest(BaseModel):
     }
 
 
-class IncidentResponse(BaseModel):
-    incident_id: str
-    title: str
-    status: str
-    severity: str
-    affected_service: str
-    diagnosis: str
-    confidence: float
-    proposed_actions: list[dict[str, Any]]
-    execution_result: dict[str, Any] | None
-    investigation_cycles: int
-    audit_trail: list[dict[str, Any]]
-
-
 class IncidentStatusResponse(BaseModel):
+    """What a person needs to decide: the plan, and the evidence behind it."""
+
     incident_id: str
     status: str
     awaiting_approval: bool
-    proposed_actions: list[dict[str, Any]]
+    routing_decision: str | None
+    investigation_cycles: int
     diagnosis: str
     confidence: float
-    approved_by: str = ""
+    proposed_actions: list[dict[str, Any]]
+    plan_id: str = Field(description="Send this back when approving. It changes if the plan does.")
+    approved_by: str
+    log_findings: list[str]
+    metrics_findings: list[str]
+    change_findings: list[str]
+    runbook_findings: list[str]
+    execution_result: dict[str, Any] | None
+    audit_trail: list[dict[str, Any]]

@@ -15,12 +15,14 @@ from __future__ import annotations
 
 import asyncio
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
 from incident_commander.core.config import get_settings
 from incident_commander.core.constants import IncidentSeverity, IncidentStatus
 from incident_commander.core.state import _merge_findings, initial_state
+from incident_commander.graphs import investigation_subgraph
 from incident_commander.graphs.supervisor import build_graph
 from incident_commander.services.checkpointer import get_sync_checkpointer
 
@@ -68,53 +70,34 @@ class TestInvestigationFanOut:
         assert result["change_findings"], "change analyst produced no findings"
         assert result["runbook_findings"], "runbook retriever produced no findings"
 
-    async def test_analysts_run_concurrently_not_sequentially(self) -> None:
-        """Fan-out must overlap in time — this is the point of the subgraph.
+    async def test_analysts_run_concurrently_not_sequentially(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Build the real subgraph around probes that count how many run at once."""
+        in_flight = peak = 0
 
-        Each analyst is replaced with a probe that records how many peers are
-        in-flight when it runs. If LangGraph executed them one at a time the peak
-        would be 1, which is exactly the regression worth catching.
-        """
-        from incident_commander.graphs import investigation_subgraph as subgraph_module
+        async def probe(state: dict[str, Any]) -> dict[str, Any]:
+            nonlocal in_flight, peak
+            in_flight += 1
+            peak = max(peak, in_flight)
+            await asyncio.sleep(0.05)
+            in_flight -= 1
+            return {}
 
-        in_flight = 0
-        peak = 0
-        lock = asyncio.Lock()
+        for node in ("log_analyst", "metrics_analyst", "change_analyst", "runbook_retriever"):
+            monkeypatch.setattr(investigation_subgraph, f"{node}_node", probe)
+        await investigation_subgraph.build_investigation_subgraph().ainvoke(_incident("INC-CONC"))
+        assert peak == 4
 
-        def make_probe(field: str) -> Any:
-            async def probe(state: dict[str, Any]) -> dict[str, Any]:
-                nonlocal in_flight, peak
-                async with lock:
-                    in_flight += 1
-                    peak = max(peak, in_flight)
-                # Yield control so genuinely parallel branches can interleave.
-                await asyncio.sleep(0.05)
-                async with lock:
-                    in_flight -= 1
-                return {field: [f"{field} probe"]}
-
-            return probe
-
-        from langgraph.graph import END, START, StateGraph
-
-        from incident_commander.core.state import IncidentStateDict
-
-        builder = StateGraph(IncidentStateDict)
-        for node, field in [
-            ("log_analyst", "log_findings"),
-            ("metrics_analyst", "metrics_findings"),
-            ("change_analyst", "change_findings"),
-            ("runbook_retriever", "runbook_findings"),
-        ]:
-            builder.add_node(node, make_probe(field))
-            builder.add_edge(START, node)
-            builder.add_edge(node, END)
-
-        probe_subgraph = builder.compile()
-        await probe_subgraph.ainvoke(_incident("INC-CONCURRENCY"))
-
-        assert peak > 1, f"analysts ran sequentially (peak concurrency {peak})"
-        assert subgraph_module.investigation_subgraph is not None
+    async def test_one_failed_analyst_keeps_the_other_findings(self, graph: Any) -> None:
+        with patch(
+            "incident_commander.agents.metrics_analyst.get_llm", side_effect=TimeoutError
+        ):
+            result = await graph.ainvoke(_incident("INC-ONE-DOWN"), config=_config("INC-ONE-DOWN"))
+        assert result["status"] == IncidentStatus.AWAITING_APPROVAL
+        assert result["log_findings"] and not result["metrics_findings"]
+        failed = [e["agent"] for e in result["audit_trail"] if e.get("event") == "failed"]
+        assert failed == ["metrics_analyst"]
 
 
 # --------------------------------------------------------------------------- #
@@ -156,7 +139,7 @@ class TestReducerMerge:
         assert set(result["log_findings"]) == {"from first", "from second"}
 
     async def test_audit_trail_accumulates_across_nodes(self, graph: Any) -> None:
-        """audit_trail uses operator.add, so every node appends rather than replaces."""
+        """Every node appends to audit_trail, and no entry is stored twice."""
         result = await graph.ainvoke(_incident("INC-AUDIT"), config=_config("INC-AUDIT"))
 
         agents = [entry["agent"] for entry in result["audit_trail"]]
@@ -164,7 +147,7 @@ class TestReducerMerge:
         assert "supervisor" in agents
         assert "planner" in agents
         # Four analysts plus supervisor and planner all record their work.
-        assert len(result["audit_trail"]) >= 6
+        assert len(result["audit_trail"]) == 6
 
 
 # --------------------------------------------------------------------------- #

@@ -106,6 +106,25 @@ app.graph_backend  backend=postgres  durable=True
 
 Tables are created automatically on first boot via `checkpointer.setup()`.
 
+### When a run fails, hangs or loses its server
+
+A run belongs to the server, not to the request that started it, so closing the page or the
+stream changes nothing. Three things can still stop one:
+
+| What happened | What the app does |
+|---------------|-------------------|
+| An error, such as the model being down | `escalated` straight away |
+| It takes longer than `RUN_TIMEOUT_SECONDS` | Stopped, then `escalated` |
+| The server died or was redeployed | With Postgres, another server (or the restarted one) marks it `escalated` once it has been quiet for `RUN_TIMEOUT_SECONDS` plus a minute. It looks every minute |
+
+None of them is retried. After an approval the rollback may already have run, so the reason tells
+the person to check the service first. With in-memory storage a dead server loses its incidents.
+
+### After a rollback
+
+The executor reads one minute of metrics, up to `RECOVERY_CHECKS` times. The incident is `resolved`
+only if there is traffic, no anomaly, and an error rate of at most `RECOVERY_MAX_ERROR_RATE_PCT`.
+
 ---
 
 ## 3. LangSmith tracing
@@ -157,6 +176,11 @@ so the endpoint is safe to call in every environment.
 | `LANGCHAIN_PROJECT` | `incident-commander` | LangSmith project |
 | `MAX_INVESTIGATION_CYCLES` | `5` | Caps investigate → plan loops |
 | `ROLLBACK_ENABLED` | `true` | Kill switch for destructive tools |
+| `RECOVERY_MAX_ERROR_RATE_PCT` | `1.0` | Highest error rate that counts as recovered |
+| `RECOVERY_CHECKS` | `5` | How often to look after a rollback before giving up |
+| `RECOVERY_WAIT_SECONDS` | `30` | Wait between those checks |
+| `RUN_TIMEOUT_SECONDS` | `900` | Longest a run may take. Keep it above the slowest rollback plus all recovery checks |
+| `ESCALATION_WEBHOOK_URL` | none | Gets `{"text": ...}` when a person has to take over, for example a Slack incoming webhook. Without it, nobody is told |
 | `ENVIRONMENT` | `development` | `production` tightens CORS |
 | `LOG_LEVEL` | `INFO` | Structured log level |
 
@@ -179,11 +203,13 @@ The integration suite covers what unit tests structurally cannot:
 | `tests/integration/test_risk_policy.py` | Risk decided in code, executor limited to the approved action |
 | `tests/unit/api/test_security.py` | Tokens, roles, webhook signatures, repeated alerts, approving twice |
 | `tests/integration/test_graph_routing.py` | Routing decisions and escalation |
+| `tests/integration/test_runs.py` | Leaving the stream, failed and stalled runs, evidence, changed plans. Set `TEST_DATABASE_URL` to include the Postgres one |
+| `tests/unit/agents/test_executor.py` | A fix counts only if the tool ran and the metrics recovered |
 
 Notable cases worth knowing about:
 
-- **Fan-out is asserted by concurrency, not output.** Probe nodes record peak
-  simultaneous execution; if LangGraph ever ran the analysts sequentially the
+- **Fan-out is asserted by concurrency, not output.** The real subgraph is built around probes
+  that record how many run at once; if LangGraph ever ran the analysts sequentially the
   peak would be 1 and the test fails. Checking only that all four fields were
   populated would pass either way.
 - **Resume must not redo work.** After approval the findings count and cycle
@@ -202,7 +228,7 @@ Notable cases worth knowing about:
 |----------|-----|
 | `GET /health` | Liveness plus the active checkpoint backend |
 | `GET /ready` | Readiness |
-| `GET /api/v1/incidents/{id}` | Current state (from the checkpointer) |
+| `GET /api/v1/incidents/{id}` | Current state, findings, audit trail and result |
 | `GET /api/v1/incidents/{id}/history` | Every persisted superstep, oldest first |
 | `GET /api/v1/incidents/{id}/trace` | LangSmith link |
 | `/ui` | Demo dashboard |
@@ -222,4 +248,5 @@ Notable cases worth knowing about:
 - [ ] HTTPS in front of the API, since tokens travel in a header
 - [ ] Real backends implemented behind `tools/base.py` interfaces
 - [ ] Idempotency keys honoured by the rollback adapter
+- [ ] `ESCALATION_WEBHOOK_URL` set, or nobody hears about an escalation
 - [ ] `make test` green in CI

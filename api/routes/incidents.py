@@ -2,21 +2,21 @@
 
 Endpoints:
   POST   /incidents                     — create & stream investigation (SSE)
-  GET    /incidents/{id}                — current incident state
+  GET    /incidents/{id}                — current state, with the evidence behind the plan
   PATCH  /incidents/{id}/approve        — HITL approve + resume (SSE)
   GET    /incidents/{id}/history        — time-travel: every checkpoint step
-  GET    /incidents/{id}/stream/tokens  — token-level streaming (messages mode)
   DELETE /incidents/{id}               — close an incident
 """
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import uuid
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any
 from weakref import WeakValueDictionary
 
@@ -33,6 +33,8 @@ from api.schemas.incident import (
 )
 from api.schemas.webhook import EditedAction, EditPlanRequest
 from api.security import approver, current_user
+from incident_commander.agents.base import FINDINGS
+from incident_commander.agents.resolver import escalate
 from incident_commander.core.config import ApiUser, get_settings
 from incident_commander.core.constants import IncidentStatus
 from incident_commander.core.exceptions import IncidentNotFoundError
@@ -48,6 +50,10 @@ logger = get_logger(__name__)
 
 Approver = Annotated[ApiUser, Depends(approver)]
 
+# Statuses that mean a run is working on it. Every other one is waiting or finished.
+IN_PROGRESS = (IncidentStatus.OPEN, IncidentStatus.INVESTIGATING, IncidentStatus.REMEDIATING)
+
+_runs: set[asyncio.Task[None]] = set()  # asyncio itself would let a running task be collected
 _locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
 
@@ -113,53 +119,125 @@ async def _get_state(incident_id: str) -> dict[str, Any]:
     return snapshot.values
 
 
-async def _state_event_stream(
-    incident_id: str,
-    input_state: dict[str, Any] | None,
-) -> AsyncGenerator[dict[str, Any], None]:
-    """Yield SSE state-update events from the graph."""
-    config = _config(incident_id)
-    async for event in _graph().astream(input_state, config=config, stream_mode="values"):
-        yield {
-            "event": "state_update",
-            "data": json.dumps({
-                "incident_id": incident_id,
-                "status": event.get("status"),
-                "routing_decision": event.get("routing_decision"),
-                "diagnosis": event.get("diagnosis", ""),
-                "confidence": event.get("confidence", 0.0),
-                "proposed_actions": event.get("proposed_actions", []),
-                "investigation_cycles": event.get("investigation_cycles", 0),
-            }),
-        }
-    yield {"event": "done", "data": json.dumps({"incident_id": incident_id})}
+def _plan_id(state: dict[str, Any]) -> str:
+    """A short fingerprint of the proposed actions, so approving can prove which plan was read."""
+    plan = json.dumps(state.get("proposed_actions") or [], sort_keys=True)
+    return hashlib.sha256(plan.encode()).hexdigest()[:12]
 
 
-async def _token_stream(
-    incident_id: str,
-    input_state: dict[str, Any] | None,
-) -> AsyncGenerator[dict[str, Any], None]:
-    """Yield token-level SSE events using LangGraph messages stream mode.
+def _view(incident_id: str, state: dict[str, Any]) -> dict[str, Any]:
+    """What the API shows of an incident. The GET and the live stream send the same thing."""
+    status_ = state.get("status", IncidentStatus.OPEN)
+    return IncidentStatusResponse(
+        incident_id=incident_id,
+        status=status_,
+        awaiting_approval=status_ == IncidentStatus.AWAITING_APPROVAL,
+        routing_decision=state.get("routing_decision"),
+        investigation_cycles=state.get("investigation_cycles", 0),
+        diagnosis=state.get("diagnosis", ""),
+        confidence=state.get("confidence", 0.0),
+        proposed_actions=state.get("proposed_actions", []),
+        plan_id=_plan_id(state),
+        approved_by=state.get("approved_by", ""),
+        **{key: state.get(key, []) for key in FINDINGS},
+        execution_result=state.get("execution_result"),
+        audit_trail=state.get("audit_trail", []),
+    ).model_dump(mode="json")
 
-    This lets a frontend show the planner's diagnosis forming word-by-word,
-    exactly like ChatGPT streaming — not just state snapshots.
+
+# --------------------------------------------------------------------------- #
+#  Running an incident
+# --------------------------------------------------------------------------- #
+
+def start_run(incident_id: str) -> asyncio.Queue[dict[str, Any] | None]:
+    """Continue a saved incident in the background, until it pauses or ends.
+
+    Nobody has to stay connected: the work belongs to this task, not to the request. The queue
+    gets each new state, then None. Readers may ignore it.
     """
-    config = _config(incident_id)
-    async for event_type, event_data in _graph().astream(
-        input_state, config=config, stream_mode="messages"
-    ):
-        if event_type == "messages":
-            for msg, meta in event_data:
-                content = getattr(msg, "content", "")
-                if content:
-                    yield {
-                        "event": "token",
-                        "data": json.dumps({
-                            "incident_id": incident_id,
-                            "node": meta.get("langgraph_node", ""),
-                            "content": content,
-                        }),
-                    }
+    updates: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+    task = asyncio.create_task(_run(incident_id, updates))
+    _runs.add(task)
+    task.add_done_callback(_runs.discard)
+    return updates
+
+
+async def _run(incident_id: str, updates: asyncio.Queue[dict[str, Any] | None]) -> None:
+    try:
+        async with asyncio.timeout(get_settings().run_timeout_seconds):
+            # None: continue from the saved state
+            async for state in _graph().astream(
+                None, config=_config(incident_id), stream_mode="values"
+            ):
+                updates.put_nowait(state)
+        logger.info("incident.run_finished", incident_id=incident_id)
+    except Exception as exc:
+        logger.exception("incident.run_failed", incident_id=incident_id)
+        try:
+            if state := await _hand_over(incident_id, f"The run failed ({type(exc).__name__})."):
+                updates.put_nowait(state)
+        except Exception:
+            # The database may be down. With Postgres, escalate_stalled finds it later.
+            logger.exception("incident.hand_over_failed", incident_id=incident_id)
+    finally:
+        updates.put_nowait(None)
+
+
+async def _hand_over(
+    incident_id: str, reason: str, idle_since: datetime | None = None
+) -> dict[str, Any] | None:
+    """Give an unfinished incident to a person. None if it no longer needs that.
+
+    It never retries. After an approval the rollback may already have happened, and only a
+    person can check that.
+    """
+    async with incident_lock(incident_id):
+        snapshot = await _graph().aget_state(_config(incident_id))
+        state = snapshot.values
+        if state.get("status") not in IN_PROGRESS:
+            return None
+        if idle_since and datetime.fromisoformat(snapshot.created_at) > idle_since:
+            return None
+        if state["status"] == IncidentStatus.REMEDIATING:
+            reason += " The rollback was approved and may have run. Check the service first."
+        await _graph().aupdate_state(
+            _config(incident_id), await escalate(state, reason), as_node="escalate"
+        )
+        return await _get_state(incident_id)
+
+
+async def escalate_stalled() -> None:
+    """Find incidents whose server died mid-run, and hand each one to a person.
+
+    A live run is stopped after run_timeout_seconds, so anything quiet for longer has no run.
+    """
+    settings = get_settings()
+    idle_since = datetime.now(tz=UTC) - timedelta(seconds=settings.run_timeout_seconds + 60)
+    # ponytail: reads the last checkpoint of every incident. Add a status table if that gets slow.
+    async with await psycopg.AsyncConnection.connect(settings.database_url) as conn:
+        rows = await conn.execute(
+            """
+            SELECT thread_id FROM (
+                SELECT DISTINCT ON (thread_id) thread_id, checkpoint
+                FROM checkpoints WHERE checkpoint_ns = ''
+                ORDER BY thread_id, checkpoint_id DESC
+            ) AS latest
+            WHERE (checkpoint->>'ts')::timestamptz < %s
+              AND coalesce(checkpoint->'channel_values'->>'status', %s) = ANY(%s)
+            """,
+            (idle_since, IncidentStatus.OPEN, list(IN_PROGRESS)),
+        )
+        stalled = [thread_id for (thread_id,) in await rows.fetchall()]
+    for incident_id in stalled:
+        await _hand_over(incident_id, "The server stopped part-way through.", idle_since)
+
+
+async def _watch(
+    incident_id: str, updates: asyncio.Queue[dict[str, Any] | None]
+) -> AsyncGenerator[dict[str, Any], None]:
+    """Show a run as SSE events. Leaving only stops the watching."""
+    while (state := await updates.get()) is not None:
+        yield {"event": "state_update", "data": json.dumps(_view(incident_id, state))}
     yield {"event": "done", "data": json.dumps({"incident_id": incident_id})}
 
 
@@ -181,29 +259,22 @@ async def create_incident(body: CreateIncidentRequest) -> EventSourceResponse:
         affected_service=body.affected_service,
         alert_source=body.alert_source,
     )
+    # Saved before we reply, so the incident can be looked up from the first moment.
+    await _graph().aupdate_state(_config(incident_id), state, as_node="__start__")
     return EventSourceResponse(
-        _state_event_stream(incident_id, input_state=state),
-        headers={"X-Incident-ID": incident_id},
+        _watch(incident_id, start_run(incident_id)), headers={"X-Incident-ID": incident_id}
     )
 
 
 @router.get("/{incident_id}", response_model=IncidentStatusResponse)
-async def get_incident(incident_id: str) -> IncidentStatusResponse:
+async def get_incident(incident_id: str) -> dict[str, Any]:
     """Retrieve the current state of an incident."""
     try:
         state = await _get_state(incident_id)
     except IncidentNotFoundError:
         raise HTTPException(status_code=404, detail=f"Incident '{incident_id}' not found.")
 
-    return IncidentStatusResponse(
-        incident_id=incident_id,
-        status=state.get("status", IncidentStatus.OPEN),
-        awaiting_approval=state.get("status") == IncidentStatus.AWAITING_APPROVAL,
-        proposed_actions=state.get("proposed_actions", []),
-        diagnosis=state.get("diagnosis", ""),
-        confidence=state.get("confidence", 0.0),
-        approved_by=state.get("approved_by", ""),
-    )
+    return _view(incident_id, state)
 
 
 @router.patch("/{incident_id}/approve", status_code=status.HTTP_202_ACCEPTED)
@@ -213,10 +284,10 @@ async def approve_action(
     """Submit human approval for a proposed action and resume execution.
 
     HITL resume pattern:
-      1. Checks that the incident is waiting and the action index exists.
+      1. Checks that the incident is waiting, the plan is the one shown and the index exists.
       2. Injects approved_action into the checkpoint via update_state().
-      3. Re-invokes the graph (input=None) — resumes from the checkpoint.
-      4. Streams state updates as SSE until the graph terminates.
+      3. Resumes the graph from the checkpoint, in the background.
+      4. Streams state updates as SSE. Closing the stream doesn't stop the work.
     """
     async with incident_lock(incident_id):
         try:
@@ -224,6 +295,8 @@ async def approve_action(
         except IncidentNotFoundError:
             raise HTTPException(status_code=404, detail=f"Incident '{incident_id}' not found.")
         _require_waiting(state)
+        if body.plan_id and body.plan_id != _plan_id(state):
+            raise HTTPException(409, "The plan has changed since you read it. Look at it again.")
 
         proposed_actions = state.get("proposed_actions", [])
         if body.action_index >= len(proposed_actions):
@@ -272,9 +345,7 @@ async def approve_action(
             as_node="human_approval",
         )
 
-    return EventSourceResponse(
-        _state_event_stream(incident_id, input_state=None),
-    )
+    return EventSourceResponse(_watch(incident_id, start_run(incident_id)))
 
 
 @router.get("/{incident_id}/history")
@@ -324,28 +395,6 @@ async def get_incident_history(incident_id: str) -> list[dict[str, Any]]:
     for index, entry in enumerate(chronological):
         entry["step"] = index
     return chronological
-
-
-@router.get("/{incident_id}/stream/tokens")
-async def stream_tokens(incident_id: str) -> EventSourceResponse:
-    """Stream token-level output from an in-progress incident investigation.
-
-    Unlike the state-snapshot stream, this yields individual tokens as the
-    LLM produces them — enabling real-time word-by-word display in a frontend.
-    Only useful while the graph is actively running.
-
-    Streaming resumes the graph, so it is refused once a person or the executor is involved.
-    Otherwise reading the stream could skip the pause or run an approved action again.
-    """
-    try:
-        state = await _get_state(incident_id)
-    except IncidentNotFoundError:
-        raise HTTPException(status_code=404, detail=f"Incident '{incident_id}' not found.")
-    if state.get("status") in (IncidentStatus.AWAITING_APPROVAL, IncidentStatus.REMEDIATING):
-        raise HTTPException(409, f"This incident is '{state.get('status')}'.")
-    return EventSourceResponse(
-        _token_stream(incident_id, input_state=None),
-    )
 
 
 @router.patch("/{incident_id}/edit-plan", status_code=200)
@@ -424,6 +473,7 @@ async def edit_plan(
         "incident_id": incident_id,
         "action_index": body.action_index,
         "updated_action": updated_action,
+        "plan_id": _plan_id({"proposed_actions": proposed_actions}),
         "notes": body.notes,
     }
 
@@ -448,9 +498,12 @@ async def close_incident(incident_id: str, user: Approver) -> dict[str, str]:
     """Close an incident without executing any action."""
     async with incident_lock(incident_id):
         try:
-            await _get_state(incident_id)
+            state = await _get_state(incident_id)
         except IncidentNotFoundError:
             raise HTTPException(status_code=404, detail="Incident not found.")
+        if state.get("status") in IN_PROGRESS:
+            # The run would carry on and overwrite "closed".
+            raise HTTPException(409, f"This incident is '{state['status']}'. Wait for it to stop.")
 
         # Attributed to resolve, whose only edge is END: closing an incident ends the
         # workflow rather than leaving a node queued to run.

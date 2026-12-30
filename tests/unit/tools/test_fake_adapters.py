@@ -98,8 +98,10 @@ class TestFakeRollbackBackend:
         assert result.rolled_back_to == "v1.2.3"
 
     def test_idempotent_task_id(self) -> None:
-        """Same task_id should produce same result (idempotency in real systems)."""
+        """A repeated task_id returns the first result and rolls nothing back."""
         backend = FakeRollbackBackend()
-        r1 = backend.rollback_to_version("api", version="v1.0.0", task_id="idempotent-001")
-        # In the fake, calling again with the same version effectively re-sets it
-        assert r1.success is True
+        first = backend.rollback_to_previous("api", task_id="t1")
+        assert backend.rollback_to_previous("api", task_id="t1") is first
+        assert backend.rollback_to_previous("api", task_id="t2").rolled_back_to != (
+            first.rolled_back_to
+        )

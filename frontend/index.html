@@ -415,6 +415,7 @@ function statusBadge(status) {
     awaiting_approval: 'badge-awaiting',
     remediating: 'badge-remediating',
     resolved: 'badge-resolved',
+    escalated: 'badge-escalated',
     closed: 'badge-open',
   }[status] || 'badge-open';
   return `<span class="badge ${cls}">${escHtml(status || 'open')}</span>`;
@@ -567,7 +568,9 @@ function renderOutput(state, incidentId) {
           <span class="log-msg">${escHtml(
             e.decision ? `→ ${e.decision}` :
             e.event === 'resolved' ? '✓ Incident resolved' :
-            e.event === 'escalated' ? '⚠ Escalated to human' :
+            e.event === 'escalated' ? `⚠ Needs a person. ${e.reason || ''}` :
+            e.event === 'failed' ? `✗ Failed (${e.reason}). No data from this one.` :
+            e.result ? e.result :
             e.findings_count != null ? `${e.findings_count} findings` :
             e.confidence != null ? `confidence ${Math.round(e.confidence * 100)}%` :
             ''
@@ -609,6 +612,7 @@ document.getElementById('incident-form').addEventListener('submit', async (e) =>
       `Incident: ${currentIncidentId}`;
 
     // Render initial skeleton
+    currentState = {};
     renderOutput({ status: 'investigating', audit_trail: [] }, currentIncidentId);
 
     // Stream SSE events
@@ -652,7 +656,7 @@ async function approveAction(index) {
   try {
     const resp = await callApi(`/${currentIncidentId}/approve`, {
       method: 'PATCH',
-      body: JSON.stringify({ action_index: index, notes }),
+      body: JSON.stringify({ action_index: index, notes, plan_id: currentState.plan_id }),
     });
     appendLog('human', `✓ Approved action #${index + 1}. Resuming execution…`);
 

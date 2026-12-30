@@ -110,32 +110,61 @@ class TestPlannerNode:
         assert result["needs_more_investigation"] is True
         assert result["routing_decision"] == RoutingDecision.INVESTIGATE
 
+    @pytest.mark.parametrize(
+        ("kinds", "confidence", "expected"),
+        [
+            (["rollback"], 0.9, RoutingDecision.AWAIT_APPROVAL),
+            (["investigate_more", "rollback"], 0.9, RoutingDecision.AWAIT_APPROVAL),
+            (["rollback"], 0.49, RoutingDecision.INVESTIGATE),
+            (["investigate_more"], 0.9, RoutingDecision.INVESTIGATE),
+            (["escalate"], 0.9, RoutingDecision.ESCALATE),
+            (["investigate_more", "escalate"], 0.9, RoutingDecision.ESCALATE),
+            ([], 0.9, RoutingDecision.ESCALATE),
+        ],
+    )
     @patch("incident_commander.agents.planner.get_llm")
-    async def test_non_destructive_action_auto_approved(
+    async def test_where_each_plan_goes(
+        self,
+        mock_get_llm: MagicMock,
+        investigating_state: dict,
+        kinds: list[str],
+        confidence: float,
+        expected: RoutingDecision,
+    ) -> None:
+        """No plan closes an incident, and nothing is approved without a person."""
+        from incident_commander.agents.planner import planner_node
+
+        actions = [
+            ProposedAction(action_type=k, description="d", service="api", priority=1) for k in kinds
+        ]
+        mock_get_llm.return_value = _planner_llm_mock(
+            PlannerOutput(diagnosis="d", confidence=confidence, proposed_actions=actions)
+        )
+        result = await planner_node(investigating_state)
+        assert result["routing_decision"] == expected
+        assert result["approved_action"] is None
+
+    @patch("incident_commander.agents.planner.get_llm")
+    async def test_no_findings_means_no_guess(
+        self, mock_get_llm: MagicMock, checkout_incident_state: dict
+    ) -> None:
+        from incident_commander.agents.planner import planner_node
+
+        result = await planner_node(checkout_incident_state)
+        assert result["routing_decision"] == RoutingDecision.INVESTIGATE
+        assert mock_get_llm.call_count == 0
+
+    @patch("incident_commander.agents.planner.get_llm")
+    async def test_the_plan_is_told_which_source_is_missing(
         self, mock_get_llm: MagicMock, investigating_state: dict
     ) -> None:
         from incident_commander.agents.planner import planner_node
 
-        mock_get_llm.return_value = _planner_llm_mock(
-            PlannerOutput(
-                diagnosis="Traffic spike, no code change needed.",
-                confidence=0.9,
-                proposed_actions=[
-                    ProposedAction(
-                        action_type="investigate_more",
-                        description="Monitor for 5 min",
-                        service="api",
-                        is_destructive=False,
-                        priority=1,
-                    )
-                ],
-                needs_more_investigation=False,
-            )
-        )
-
-        result = await planner_node(investigating_state)
-        assert result["routing_decision"] == RoutingDecision.EXECUTE
-        assert result["approved_action"] is not None
+        model = _planner_llm_mock(PlannerOutput(diagnosis="d", confidence=0.9))
+        mock_get_llm.return_value = model
+        await planner_node({**investigating_state, "metrics_findings": []})
+        prompt = model.with_structured_output.return_value.ainvoke.call_args[0][0][1].content
+        assert "### Metrics Findings\n  - No data from this source." in prompt
 
     @patch("incident_commander.agents.planner.get_llm")
     async def test_audit_trail_includes_planner_entry(

@@ -7,7 +7,7 @@ from typing import Any
 
 from langchain_core.messages import HumanMessage, SystemMessage
 
-from incident_commander.agents.base import load_prompt, run_tool_loop
+from incident_commander.agents.base import invoke_llm_with_retry, load_prompt, run_tool_loop
 from incident_commander.core.constants import AgentRole
 from incident_commander.core.logging import get_logger
 from incident_commander.core.output_models import RunbookRetrieverOutput
@@ -44,7 +44,8 @@ async def runbook_retriever_node(state: dict[str, Any]) -> dict[str, Any]:
     tool_results = "\n".join(
         m.content for m in messages if hasattr(m, "tool_call_id")
     )
-    output: RunbookRetrieverOutput = await synthesis_llm.ainvoke(
+    output: RunbookRetrieverOutput = await invoke_llm_with_retry(
+        synthesis_llm,
         [
             SystemMessage(content=load_prompt("runbook_retriever")),
             HumanMessage(
@@ -53,7 +54,7 @@ async def runbook_retriever_node(state: dict[str, Any]) -> dict[str, Any]:
                     f"{tool_results or 'No tool results.'}"
                 )
             ),
-        ]
+        ],
     )
 
     findings = output.findings

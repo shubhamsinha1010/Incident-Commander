@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -47,9 +48,15 @@ class PagerDutyWebhookPayload(BaseModel):
 
     model_config = {"extra": "ignore"}
 
+    def _too_old(self) -> bool:
+        """A copied request keeps a valid signature. PagerDuty itself stops trying after 48 h."""
+        if not (happened := self.event.get("occurred_at")):
+            return False
+        return datetime.now(tz=UTC) - datetime.fromisoformat(happened) > timedelta(hours=49)
+
     def incidents(self) -> list[PagerDutyIncidentBody]:
         result = []
-        if self.event.get("event_type") == "incident.triggered":
+        if self.event.get("event_type") == "incident.triggered" and not self._too_old():
             result.append(PagerDutyIncidentBody(**self.event.get("data", {})))
         for msg in self.messages:
             inc_data = msg.get("incident", {})
@@ -100,7 +107,6 @@ class DatadogWebhookPayload(BaseModel):
 
 class EditedAction(ProposedAction):
     """A proposed action after a person changed it. Unknown fields are refused, not ignored."""
-    version: str | None = Field(default=None, min_length=1, description="Roll back to this one")
 
     model_config = {"extra": "forbid"}
 

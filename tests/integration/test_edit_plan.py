@@ -73,6 +73,17 @@ async def test_an_edited_version_is_the_one_restored(client: AsyncClient, rollba
     )
 
 
+async def test_the_model_cannot_choose_a_version_itself(
+    client: AsyncClient, rollback: Any
+) -> None:
+    """The person approved "the previous version", so v9.9.9 must never be restored."""
+    url = await paused_incident("INC-MODEL-VERSION")
+    model = eager_model("rollback_to_version", service="x", version="v9.9.9", task_id="x")
+    with patch("incident_commander.agents.executor.get_llm", return_value=model):
+        await client.patch(f"{url}/approve", json={})
+    assert rollback.rollback_to_version.call_count == 0
+
+
 async def test_a_chosen_version_rules_out_previous(client: AsyncClient, rollback: Any) -> None:
     url = await paused_incident("INC-EDIT-NOT-PREVIOUS")
     model = eager_model(service="checkout-api", task_id="x")
@@ -117,7 +128,7 @@ async def test_a_second_investigation_replaces_the_first_plan() -> None:
             action_type="rollback", description="Roll back", service=service, priority=1
         )
         return PlannerOutput(
-            diagnosis="d", confidence=0.4, proposed_actions=[action], needs_more_investigation=more
+            diagnosis="d", confidence=0.9, proposed_actions=[action], needs_more_investigation=more
         )
 
     model = MagicMock()

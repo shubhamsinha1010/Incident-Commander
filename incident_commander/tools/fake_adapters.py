@@ -87,11 +87,30 @@ class FakeLogBackend(LogBackend):
 # --------------------------------------------------------------------------- #
 
 class FakeMetricsBackend(MetricsBackend):
+    """Every service is broken until ``rollback`` has rolled it back."""
+
+    def __init__(self, rollback: "FakeRollbackBackend | None" = None) -> None:
+        self._rollback = rollback
 
     def query_service(
         self, service: str, window_minutes: int = 15
     ) -> MetricsQueryResult:
         seed = _seed(service)
+        # ponytail: a fixed service stays fixed until the process restarts
+        if self._rollback and service in self._rollback.rolled_back:
+            return MetricsQueryResult(
+                service=service,
+                p99_latency_ms=180,
+                error_rate_pct=0.3,
+                request_rate_rps=round(150 + (seed % 200), 0),
+                cpu_utilization_pct=40,
+                memory_utilization_pct=50,
+                anomalies=[],
+                baseline_comparison={
+                    "p99_latency_baseline_ms": 180,
+                    "error_rate_baseline_pct": 0.5,
+                },
+            )
         p99 = round(1200 + (seed % 4000), 0)
         error_rate = round(8 + (seed % 30), 1)
         cpu = round(60 + (seed % 35), 1)
@@ -228,6 +247,11 @@ class FakeRollbackBackend(RollbackBackend):
 
     def __init__(self) -> None:
         self._versions: dict[str, list[str]] = {}
+        self._done: dict[str, RollbackResult] = {}
+
+    @property
+    def rolled_back(self) -> set[str]:
+        return {r.service for r in self._done.values()}
 
     def _get_versions(self, service: str) -> list[str]:
         if service not in self._versions:
@@ -238,6 +262,8 @@ class FakeRollbackBackend(RollbackBackend):
         return self._versions[service]
 
     def rollback_to_previous(self, service: str, task_id: str) -> RollbackResult:
+        if task_id in self._done:
+            return self._done[task_id]
         versions = self._get_versions(service)
         if len(versions) < 2:
             return RollbackResult(
@@ -250,7 +276,7 @@ class FakeRollbackBackend(RollbackBackend):
         previous = versions[1]
         # Simulate the rollback
         self._versions[service] = [previous] + versions[2:]
-        return RollbackResult(
+        self._done[task_id] = RollbackResult(
             service=service,
             rolled_back_to=previous,
             success=True,
@@ -264,14 +290,17 @@ class FakeRollbackBackend(RollbackBackend):
                 "p99_latency_after_ms": 180,
             },
         )
+        return self._done[task_id]
 
     def rollback_to_version(
         self, service: str, version: str, task_id: str
     ) -> RollbackResult:
+        if task_id in self._done:
+            return self._done[task_id]
         versions = self._get_versions(service)
         current = versions[0]
         self._versions[service] = [version] + [v for v in versions if v != version]
-        return RollbackResult(
+        self._done[task_id] = RollbackResult(
             service=service,
             rolled_back_to=version,
             success=True,
@@ -285,3 +314,4 @@ class FakeRollbackBackend(RollbackBackend):
                 "p99_latency_after_ms": 160,
             },
         )
+        return self._done[task_id]

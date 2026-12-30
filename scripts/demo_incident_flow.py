@@ -135,9 +135,9 @@ async def wait_for_approval_gate(
     raise AssertionError("unreachable")
 
 
-async def approve_and_resume(client: httpx.AsyncClient, incident_id: str) -> None:
+async def approve_and_resume(client: httpx.AsyncClient, incident_id: str, plan_id: str) -> None:
     """Approve action 0 and consume the SSE stream produced while resuming."""
-    body = {"action_index": 0, "notes": "Approved by demo on-call engineer."}
+    body = {"action_index": 0, "notes": "Approved by demo on-call engineer.", "plan_id": plan_id}
     async with client.stream(
         "PATCH", f"{API}/incidents/{incident_id}/approve", json=body
     ) as resp:
@@ -203,13 +203,14 @@ async def run_demo(base_url: str) -> None:
             detail("", action.get("description", ""))
 
         step(5, "Engineer approves — update_state + resume from checkpoint")
-        await approve_and_resume(client, incident_id)
+        await approve_and_resume(client, incident_id, state["plan_id"])
 
         step(6, "Final state")
         resp = await client.get(f"{API}/incidents/{incident_id}")
         final = resp.json()
         detail("status", final["status"])
         detail("approved by", final["approved_by"])
+        detail("result", (final["execution_result"] or {}).get("result_summary", "none"))
 
         step(7, "Checkpoint history (durable, replayable)")
         await show_history(client, incident_id)
